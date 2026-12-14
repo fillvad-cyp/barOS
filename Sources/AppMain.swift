@@ -95,7 +95,7 @@ private final class GlobalHotKeyRegistrar: @unchecked Sendable {
 
 @MainActor
 final class BarOSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private static let fallbackVersion = "0.4.0"
+    private static let fallbackVersion = "0.4.1"
 
     private var renderer: BarOLEDMetalRenderer!
     private var session: TouchBarSessionController!

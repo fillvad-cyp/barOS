@@ -278,36 +278,12 @@ struct BarShaderUniforms {
     float4 hudAccent;        // rgb=hudAccent, a=hudPhase (charging sweep / audio wave)
     float4 themeColor;       // rgb=active BarTheme accent, a=reserved
     float4 layoutFlashColor; // rgb=layout flash accent, a=reserved
-    float4 levels0;          // FFT bins 0..3
-    float4 levels1;          // FFT bins 4..7
-    float4 levels2;          // FFT bins 8..11
-    float4 levels3;          // FFT bins 12..15
-
-    float4 fxMeta0;          // (x, progress01, kindFloat, width)
-    float4 fxMeta1;
-    float4 fxMeta2;
-    float4 fxMeta3;
-    float4 fxMeta4;
-    float4 fxMeta5;
-    float4 fxMeta6;
-    float4 fxMeta7;
-
-    float4 fxCol0;           // (r, g, b, intensity)
-    float4 fxCol1;
-    float4 fxCol2;
-    float4 fxCol3;
-    float4 fxCol4;
-    float4 fxCol5;
-    float4 fxCol6;
-    float4 fxCol7;
+    float4 levels[4];        // FFT bins 0..15 (exact 64-byte match with Swift levels0..3)
+    float4 fxMeta[8];        // (x, progress01, kindFloat, width) (exact 128-byte match with Swift fxMeta0..7)
+    float4 fxCol[8];         // (r, g, b, intensity) (exact 128-byte match with Swift fxCol0..7)
 
     float4 instrumentSpan;   // (surfaceMinXNorm, surfaceMaxXNorm, jamBeatPulse, isDownbeat)
-    float4 pianoGlow0;       // Piano 0..3 | Drums/DJ pad 0..3   | Guitar fret 0..3  | Theremin pt 0
-    float4 pianoGlow1;       // Piano 4..7 | Drums/DJ pad 4..7   | Guitar fret 4..7  | Theremin pt 1
-    float4 pianoGlow2;       // Piano 8..11| Drums/DJ shock 0..3 | Guitar fret 8..11 | Theremin pt 2
-    float4 pianoGlow3;       // Piano 12..15|Drums/DJ shock 4..7 | unused            | Theremin pt 3
-    float4 pianoGlow4;       // Piano 16..19|DJ held 0..3
-    float4 pianoGlow5;       // Piano 20..23|DJ held 4..7
+    float4 pianoGlow[6];     // 24 floats (exact 96-byte match with Swift pianoGlow0..5)
 };
 
 struct VertexOut {
@@ -332,9 +308,7 @@ static inline float getBin(constant BarShaderUniforms& u, int idx) {
     idx = clamp(idx, 0, 15);
     int vecIdx = idx >> 2;
     int comp = idx & 3;
-    float4 v = (vecIdx == 0) ? u.levels0 :
-               (vecIdx == 1) ? u.levels1 :
-               (vecIdx == 2) ? u.levels2 : u.levels3;
+    float4 v = u.levels[vecIdx];
     return (comp == 0) ? v.x :
            (comp == 1) ? v.y :
            (comp == 2) ? v.z : v.w;
@@ -349,56 +323,25 @@ static inline float sampleFFT(constant BarShaderUniforms& u, float normPos) {
 }
 
 static inline float4 getFXMeta(constant BarShaderUniforms& u, int idx) {
-    switch (idx) {
-        case 0: return u.fxMeta0;
-        case 1: return u.fxMeta1;
-        case 2: return u.fxMeta2;
-        case 3: return u.fxMeta3;
-        case 4: return u.fxMeta4;
-        case 5: return u.fxMeta5;
-        case 6: return u.fxMeta6;
-        default: return u.fxMeta7;
-    }
+    return u.fxMeta[clamp(idx, 0, 7)];
 }
 
 static inline float4 getFXCol(constant BarShaderUniforms& u, int idx) {
-    switch (idx) {
-        case 0: return u.fxCol0;
-        case 1: return u.fxCol1;
-        case 2: return u.fxCol2;
-        case 3: return u.fxCol3;
-        case 4: return u.fxCol4;
-        case 5: return u.fxCol5;
-        case 6: return u.fxCol6;
-        default: return u.fxCol7;
-    }
+    return u.fxCol[clamp(idx, 0, 7)];
 }
 
 static inline float getPianoGlow(constant BarShaderUniforms& u, int idx) {
     idx = clamp(idx, 0, 23);
     int vecIdx = idx >> 2;
     int comp = idx & 3;
-    float4 v;
-    switch (vecIdx) {
-        case 0: v = u.pianoGlow0; break;
-        case 1: v = u.pianoGlow1; break;
-        case 2: v = u.pianoGlow2; break;
-        case 3: v = u.pianoGlow3; break;
-        case 4: v = u.pianoGlow4; break;
-        default: v = u.pianoGlow5; break;
-    }
+    float4 v = u.pianoGlow[vecIdx];
     return (comp == 0) ? v.x :
            (comp == 1) ? v.y :
            (comp == 2) ? v.z : v.w;
 }
 
 static inline float4 getThereminPoint(constant BarShaderUniforms& u, int idx) {
-    switch (idx) {
-        case 0: return u.pianoGlow0;
-        case 1: return u.pianoGlow1;
-        case 2: return u.pianoGlow2;
-        default: return u.pianoGlow3;
-    }
+    return u.pianoGlow[clamp(idx, 0, 3)];
 }
 
 // Evaluates a single glowing OLED aurora wave ribbon with 3-tier Gaussian bloom

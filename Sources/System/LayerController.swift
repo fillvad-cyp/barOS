@@ -34,11 +34,16 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var configObserverID: UUID?
 
-    // Modifier layer monitors & smart debounce
+    // Modifier layer monitors, pass-through Accessibility CGEventTap & smart debounce
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
     private var globalKeyDownMonitor: Any?
     private var localKeyDownMonitor: Any?
+    private var keyEventTap: CFMachPort?
+    private var keyEventTapSource: CFRunLoopSource?
+    private var keyDownEventsSeen: Int = 0
+    private var lastHandledKeyTimestamp: TimeInterval = 0
+    private var lastHandledKeyCode: UInt16 = 0xFFFF
     private var pendingLayer: BarLayer?
     private var pendingLayerWorkItem: DispatchWorkItem?
     private var activeLayer: BarLayer = .base
@@ -256,6 +261,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
         if let m = localFlagsMonitor { NSEvent.removeMonitor(m); localFlagsMonitor = nil }
         if let m = globalKeyDownMonitor { NSEvent.removeMonitor(m); globalKeyDownMonitor = nil }
         if let m = localKeyDownMonitor { NSEvent.removeMonitor(m); localKeyDownMonitor = nil }
+        tearDownKeyEventTap()
 
         cancelPendingLayerSwitch()
         stopModifierWatchdog()
@@ -481,6 +487,8 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
             "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
             "accessibilityTrusted": AXIsProcessTrusted(),
             "inputMonitoringTrusted": CGPreflightListenEventAccess(),
+            "keyTapActive": (keyEventTap != nil),
+            "keyDownEventsSeen": keyDownEventsSeen,
             "displayServicesLoaded": controls.isDisplayServicesLoaded(),
             "mediaRemoteLoaded": controls.isMediaRemoteLoaded(),
             "tempSensor": telemetry.detectedTempSensorSource,
@@ -711,6 +719,12 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
         frontmostAppName = activeName
         hasLoadedInitialFrontmostApp = true
 
+        if fromActivation && keyEventTap == nil && AXIsProcessTrusted() {
+            // Auto-upgrade to pass-through Accessibility CGEventTap if user granted Accessibility after startup.
+            setupModifierMonitors()
+            pollDockBadgesAsync()
+        }
+
         if fromActivation &&
            hadInitialLoad &&
            !activeBundleId.isEmpty &&
@@ -884,6 +898,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
         if let m = localFlagsMonitor { NSEvent.removeMonitor(m); localFlagsMonitor = nil }
         if let m = globalKeyDownMonitor { NSEvent.removeMonitor(m); globalKeyDownMonitor = nil }
         if let m = localKeyDownMonitor { NSEvent.removeMonitor(m); localKeyDownMonitor = nil }
+        tearDownKeyEventTap()
 
         globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             self?.handleModifierFlags(event.modifierFlags)
@@ -892,15 +907,88 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
             self?.handleModifierFlags(event.modifierFlags)
             return event
         }
-        // Single keyDown monitor handles modifier debounce cancellation, Instrument Esc exit, and OLED Micro-FX
-        globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            _ = self?.handleKeyDownEvent(event)
+        // Prefer a lightweight pass-through Accessibility CGEventTap (.defaultTap) for global keyDown:
+        // on macOS 15 Sequoia, NSEvent.addGlobalMonitorForEvents(.keyDown) requires Input Monitoring,
+        // whereas a pass-through .defaultTap CGEventTap works with Accessibility alone (0ms latency).
+        installKeyEventTap()
+        if keyEventTap == nil {
+            globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                _ = self?.handleKeyDownEvent(event)
+            }
         }
         localKeyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if self?.handleKeyDownEvent(event) == true {
                 return nil
             }
             return event
+        }
+    }
+
+    private func installKeyEventTap() {
+        tearDownKeyEventTap()
+        guard AXIsProcessTrusted() else { return }
+
+        let mask = CGEventMask(1) << CGEventType.keyDown.rawValue
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        let callback: CGEventTapCallBack = { _, type, event, refcon in
+            guard let refcon else {
+                return Unmanaged.passUnretained(event)
+            }
+            let controller = Unmanaged<LayerController>.fromOpaque(refcon).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if let tap = controller.keyEventTap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            guard type == .keyDown else {
+                return Unmanaged.passUnretained(event)
+            }
+            let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            let cgFlags = event.flags
+            var nsFlags: NSEvent.ModifierFlags = []
+            if cgFlags.contains(.maskCommand) { nsFlags.insert(.command) }
+            if cgFlags.contains(.maskAlternate) { nsFlags.insert(.option) }
+            if cgFlags.contains(.maskControl) { nsFlags.insert(.control) }
+            if cgFlags.contains(.maskShift) { nsFlags.insert(.shift) }
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            _ = controller.handleKeyDownFields(
+                keyCode: keyCode,
+                flags: nsFlags,
+                isRepeat: isRepeat,
+                timestamp: nowUptime
+            )
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: userInfo
+        ) else {
+            return
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        keyEventTap = tap
+        keyEventTapSource = source
+    }
+
+    private func tearDownKeyEventTap() {
+        if let tap = keyEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            keyEventTap = nil
+        }
+        if let source = keyEventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            keyEventTapSource = nil
         }
     }
 
@@ -955,7 +1043,31 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
     /// Returns `true` only when a local key event should be consumed (e.g. `Esc` exiting Instrument mode).
     @discardableResult
     private func handleKeyDownEvent(_ event: NSEvent) -> Bool {
-        onKeystroke?(event.timestamp)
+        handleKeyDownFields(
+            keyCode: event.keyCode,
+            flags: event.modifierFlags,
+            isRepeat: event.isARepeat,
+            timestamp: event.timestamp
+        )
+    }
+
+    @discardableResult
+    private func handleKeyDownFields(
+        keyCode: UInt16,
+        flags rawFlags: NSEvent.ModifierFlags,
+        isRepeat: Bool,
+        timestamp: TimeInterval
+    ) -> Bool {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        // Deduplicate if both CGEventTap and localKeyDownMonitor observe the same keystroke in a BarOS window
+        if keyCode == lastHandledKeyCode && abs(nowUptime - lastHandledKeyTimestamp) < 0.015 {
+            return false
+        }
+        lastHandledKeyCode = keyCode
+        lastHandledKeyTimestamp = nowUptime
+        keyDownEventsSeen &+= 1
+
+        onKeystroke?(timestamp)
         if pendingLayerWorkItem != nil {
             cancelPendingLayerSwitch()
             if activeLayer == .base {
@@ -963,7 +1075,6 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
             }
         }
 
-        let keyCode = event.keyCode
         let instrumentActive = BarStateStore.shared.state.instrument.isActive
 
         // Pressing physical Esc cleanly exits OLED Musical Instruments mode
@@ -978,11 +1089,11 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
         let fxMode = BarConfigStore.shared.current.microFXMode
         guard fxMode != .off else { return false }
 
-        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let flags = rawFlags.intersection([.command, .option, .control, .shift])
 
         // 1. Return / Numpad Enter wave (enhanced double-ribbon on ⌘+Return)
         if keyCode == 36 || keyCode == 76 {
-            if !event.isARepeat {
+            if !isRepeat {
                 if flags.contains(.command) {
                     BarStateStore.shared.emitFX(.cmdEnterWave, x: 0.86)
                 } else {
@@ -996,7 +1107,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
         if flags == [.command] {
             switch keyCode {
             case 8: // ⌘C
-                if !event.isARepeat {
+                if !isRepeat {
                     lastCmdCKeyDownTime = CACurrentMediaTime()
                     BarStateStore.shared.emitFX(.copyIn, x: 0.5, accentHex: "#A855F7")
                     // Sync pasteboard counter shortly after ⌘C so the 0.6s timer never double-fires .copyIn
@@ -1009,7 +1120,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
                 BarStateStore.shared.emitFX(.pasteOut, x: 0.5, accentHex: "#38BDF8")
                 return false
             case 1: // ⌘S
-                if !event.isARepeat {
+                if !isRepeat {
                     BarStateStore.shared.emitFX(.saveGlint, x: 0.0, accentHex: "#22C55E")
                 }
                 return false
@@ -1017,7 +1128,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
                 BarStateStore.shared.emitFX(.undoSweep, x: 1.0, accentHex: "#F59E0B")
                 return false
             case 13, 12: // ⌘W or ⌘Q
-                if !event.isARepeat {
+                if !isRepeat {
                     BarStateStore.shared.emitFX(.closeCollapse, x: 0.5, accentHex: "#94A3B8")
                 }
                 return false
@@ -1028,7 +1139,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
 
         // 3. Screenshot shutter (⌘⇧3 / ⌘⇧4 / ⌘⇧5)
         if flags == [.command, .shift] && (keyCode == 20 || keyCode == 21 || keyCode == 23) {
-            if !event.isARepeat {
+            if !isRepeat {
                 BarStateStore.shared.emitFX(.shutter, x: 0.5, accentHex: "#FFFFFF")
             }
             return false

@@ -1,5 +1,5 @@
 cask "baros" do
-  version "0.4.0"
+  version "0.4.1"
   # Update from SHA256SUMS.txt attached to each GitHub Release tag
   sha256 :no_check
 
