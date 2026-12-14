@@ -503,14 +503,15 @@ public final class BarIPCServer: @unchecked Sendable {
             let layer = store.state.activeLayer.rawValue
             let animating = store.needsContinuousAnimation()
 
+            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? Self.protocolVersion
             let payload = PingResponse(
                 ok: true,
-                version: Self.protocolVersion,
+                version: appVersion,
                 layer: layer,
                 animating: animating
             )
             var encoded = (try? JSONEncoder().encode(payload))
-                ?? Data("{\"ok\":true,\"version\":\"\(Self.protocolVersion)\",\"layer\":\"base\",\"animating\":false}".utf8)
+                ?? Data("{\"ok\":true,\"version\":\"\(appVersion)\",\"layer\":\"base\",\"animating\":false}".utf8)
             encoded.append(0x0A)
             let responseData = encoded
 
@@ -541,7 +542,10 @@ public final class BarIPCServer: @unchecked Sendable {
             if merged["ok"] == nil {
                 merged["ok"] = true
             }
-            merged["version"] = Self.protocolVersion
+            if merged["version"] == nil {
+                merged["version"] = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? Self.protocolVersion
+            }
+            merged["protocolVersion"] = Self.protocolVersion
             merged["socketPath"] = path
             merged["layer"] = layer
             merged["animating"] = animating

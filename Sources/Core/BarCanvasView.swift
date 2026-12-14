@@ -83,6 +83,7 @@ public final class BarCanvasView: NSView {
     private var lastLayoutBounds: CGRect = .zero
     private var isPaused: Bool = false
     internal var primaryPreferredWidthConstraint: NSLayoutConstraint?
+    internal var onPrimaryWindowDetached: (() -> Void)?
 
     // Mouse interaction state for Desktop Preview Window clicking / scrubbing / instrument playing.
     private static var nextMouseThereminVoiceID: UInt64 = (1 << 60)
@@ -196,7 +197,10 @@ public final class BarCanvasView: NSView {
             }
         } else {
             releaseActiveMouseInstrumentVoice()
-            if !isPrimaryCanvas {
+            if isPrimaryCanvas {
+                gestureEngine.reset()
+                onPrimaryWindowDetached?()
+            } else {
                 renderTimer.stop()
             }
         }
@@ -362,10 +366,14 @@ public final class BarCanvasView: NSView {
         let loc = localPoint(from: event)
         guard bounds.contains(loc) else { return }
 
-        let currentState = stateStore.state
-        if currentState.instrument.isActive {
+        var currentState = stateStore.state
+        if GestureEngine.isInstrumentSurfaceActive(currentState) {
             resetNormalMouseState()
             releaseActiveMouseInstrumentVoice()
+            if stateStore.hasTransientAnimation {
+                stateStore.dismissTransientAnimations()
+                currentState = stateStore.state
+            }
 
             let target = renderer.hitTestAction(at: loc, state: currentState)
             switch target {
@@ -434,7 +442,7 @@ public final class BarCanvasView: NSView {
 
     public override func mouseDragged(with event: NSEvent) {
         let currentState = stateStore.state
-        if currentState.instrument.isActive {
+        if GestureEngine.isInstrumentSurfaceActive(currentState) {
             guard let dragKind = mouseInstrumentDragKind else { return }
             if dragKind != currentState.instrument.kind {
                 releaseActiveMouseInstrumentVoice()
@@ -567,12 +575,18 @@ public final class BarCanvasView: NSView {
             gestureEngine.performMediaScrub(at: loc, in: self)
             wakeIfAnimating()
         } else if case .mediaScrub = mouseInitialTarget, abs(dx) >= 4.0 {
+            if stateStore.hasTransientAnimation {
+                stateStore.dismissTransientAnimations()
+            }
             mouseIsScrubbing = true
             gestureEngine.performMediaScrub(at: loc, in: self)
             wakeIfAnimating()
         } else if !mouseSwipeTriggered,
                   case .mediaPlayPause = mouseInitialTarget,
                   abs(dx) >= GestureEngine.mediaTrackSwipeThreshold {
+            if stateStore.hasTransientAnimation {
+                stateStore.dismissTransientAnimations()
+            }
             mouseSwipeTriggered = true
             gestureEngine.triggerMediaTrackSwipe(dx: dx)
             wakeIfAnimating()
@@ -580,7 +594,7 @@ public final class BarCanvasView: NSView {
     }
 
     public override func mouseUp(with event: NSEvent) {
-        if hasActiveMouseInstrumentState || stateStore.state.instrument.isActive {
+        if hasActiveMouseInstrumentState || GestureEngine.isInstrumentSurfaceActive(stateStore.state) {
             releaseActiveMouseInstrumentVoice()
             resetNormalMouseState()
             return
@@ -599,20 +613,41 @@ public final class BarCanvasView: NSView {
             return
         }
 
+        let barWidth = bounds.width > 10.0 ? bounds.width : 1004.0
         let dx = loc.x - startLoc.x
         if case .mediaPlayPause = initialTarget, abs(dx) >= GestureEngine.mediaTrackSwipeThreshold {
+            if stateStore.hasTransientAnimation {
+                stateStore.dismissTransientAnimations()
+            }
             gestureEngine.triggerMediaTrackSwipe(dx: dx)
             wakeIfAnimating()
             return
         }
 
+        // Tap-to-skip: cancel any active transient HUD / Demo Aurora and execute the underlying target immediately.
+        let dismissed = stateStore.hasTransientAnimation ? stateStore.dismissTransientAnimations() : TransientAnimationSnapshot()
+
         var target = renderer.hitTestAction(at: loc, state: stateStore.state)
-        if target == .none && maxMove < 10.0 {
+        if target == .none && maxMove < 12.0 {
             target = initialTarget
         }
-        guard target != .none else { return }
 
-        let barWidth = bounds.width > 10.0 ? bounds.width : 1004.0
+        if case .telemetryPeek = dismissed.hadHUD, target == .telemetryPeek {
+            let normalizedX = Float(max(0.0, min(1.0, loc.x / max(1.0, barWidth))))
+            stateStore.triggerTouchRipple(normalizedX: normalizedX)
+            wakeIfAnimating()
+            return
+        }
+
+        guard target != .none else {
+            if dismissed.wasActive {
+                let normalizedX = Float(max(0.0, min(1.0, loc.x / max(1.0, barWidth))))
+                stateStore.triggerTouchRipple(normalizedX: normalizedX)
+                wakeIfAnimating()
+            }
+            return
+        }
+
         gestureEngine.executeHitTarget(target, at: loc, barWidth: barWidth, triggerRipple: true)
         wakeIfAnimating()
     }
@@ -722,6 +757,7 @@ public final class BarCanvasView: NSView {
 private final class SessionObserverBag: @unchecked Sendable {
     var workspaceTokens: [NSObjectProtocol] = []
     var distributedTokens: [NSObjectProtocol] = []
+    var appNotificationTokens: [NSObjectProtocol] = []
     var configObserverID: UUID?
     var representWorkItem: DispatchWorkItem?
 
@@ -742,6 +778,10 @@ private final class SessionObserverBag: @unchecked Sendable {
         let distCenter = DistributedNotificationCenter.default()
         for token in distributedTokens {
             distCenter.removeObserver(token)
+        }
+        let defaultCenter = NotificationCenter.default
+        for token in appNotificationTokens {
+            defaultCenter.removeObserver(token)
         }
     }
 }
@@ -811,9 +851,16 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
         canvasView.bounds
     }
 
+    /// `true` when the primary hardware Touch Bar view is attached to a visible DFR window.
+    public var isCanvasWindowVisible: Bool {
+        guard let win = canvasView.window else { return false }
+        return win.isVisible
+    }
+
     private nonisolated let gestureEngineRef: GestureEngine
     private var touchBar: NSTouchBar?
     private var shouldBePresented: Bool = false
+    private var lastDetachRepresentTime: CFTimeInterval = 0
     private let observers = SessionObserverBag()
 
     public init(
@@ -959,6 +1006,8 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
     }
 
     private func registerLifecycleObservers() {
+        NSApplication.shared.isAutomaticCustomizeTouchBarMenuItemEnabled = false
+
         let store = canvasView.stateStore
         observers.configObserverID = BarConfigStore.shared.addObserver { cfg in
             let needsEsc = TouchBarSessionController.computeNeedsVirtualEsc(configMode: cfg.virtualEscMode)
@@ -969,6 +1018,18 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
                 BarStateStore.shared.update { state in
                     state.needsVirtualEsc = needsEsc
                 }
+            }
+        }
+
+        // If another system modal or window focus change detaches the Touch Bar window while BarOS
+        // should stay presented, politely re-assert once (rate-limited so we never fight Touch ID / ⌘⇧5).
+        canvasView.onPrimaryWindowDetached = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.shouldBePresented else { return }
+                let now = CACurrentMediaTime()
+                guard now - self.lastDetachRepresentTime >= 1.5 else { return }
+                self.lastDetachRepresentTime = now
+                self.scheduleRePresentationAfterSystemEvent(delay: 0.45, onlyIfDetached: true)
             }
         }
 
@@ -991,7 +1052,7 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
                 self?.scheduleRePresentationAfterSystemEvent(delay: 0.45)
             }
         }
-        // Keep BarOS + always-on clock pinned when entering/exiting macOS Full Screen Spaces.
+        // Keep BarOS + always-on clock + global gestures pinned when entering/exiting macOS Full Screen Spaces.
         let spaceToken = wsCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil,
@@ -1001,7 +1062,77 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
                 self?.scheduleRePresentationAfterSystemEvent(delay: 0.25)
             }
         }
-        observers.workspaceTokens = [wakeToken, screenWakeToken, spaceToken]
+        // If switching between any macOS apps (Handy, Chrome, Safari, V3 Code, Full Screen, etc.)
+        // left BarOS's hardware Touch Bar displaced, immediately restore it so gestures keep working globally.
+        let appSwitchToken = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.shouldBePresented else { return }
+                if !self.isCanvasWindowVisible {
+                    self.scheduleRePresentationAfterSystemEvent(delay: 0.14, onlyIfDetached: true)
+                }
+            }
+        }
+        observers.workspaceTokens = [wakeToken, screenWakeToken, spaceToken, appSwitchToken]
+
+        // Keep BarOS's full-width Touch Bar & gestures active even while BarOS's own Settings or Preview
+        // window is open and focused (prevents AppKit's key window responder chain from hiding the modal bar).
+        let defaultCenter = NotificationCenter.default
+        let appBecomeActiveToken = defaultCenter.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.scheduleRePresentationAfterSystemEvent(delay: 0.08)
+            }
+        }
+        let appResignActiveToken = defaultCenter.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.scheduleRePresentationAfterSystemEvent(delay: 0.12)
+            }
+        }
+        let winBecomeKeyToken = defaultCenter.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let winObj = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self, self.shouldBePresented else { return }
+                if let win = winObj, win === self.canvasView.window {
+                    return
+                }
+                self.scheduleRePresentationAfterSystemEvent(delay: 0.08)
+            }
+        }
+        let winWillCloseToken = defaultCenter.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let winObj = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self, self.shouldBePresented else { return }
+                if let win = winObj, win === self.canvasView.window {
+                    return
+                }
+                self.scheduleRePresentationAfterSystemEvent(delay: 0.10)
+            }
+        }
+        observers.appNotificationTokens = [
+            appBecomeActiveToken,
+            appResignActiveToken,
+            winBecomeKeyToken,
+            winWillCloseToken
+        ]
 
         let distCenter = DistributedNotificationCenter.default()
         let unlockToken = distCenter.addObserver(
@@ -1016,7 +1147,10 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
         observers.distributedTokens = [unlockToken]
     }
 
-    private func scheduleRePresentationAfterSystemEvent(delay: TimeInterval = 0.45) {
+    private func scheduleRePresentationAfterSystemEvent(
+        delay: TimeInterval = 0.45,
+        onlyIfDetached: Bool = false
+    ) {
         guard shouldBePresented else { return }
         observers.cancelRepresent()
 
@@ -1024,6 +1158,9 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
         let workItem = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.shouldBePresented else { return }
+                if onlyIfDetached && self.isCanvasWindowVisible {
+                    return
+                }
                 guard BarOSHasDFRHardware() else {
                     self.isPresented = false
                     self.canvasView.pauseRendering()

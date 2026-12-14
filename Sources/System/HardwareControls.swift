@@ -1267,15 +1267,44 @@ public final class HardwareControls: @unchecked Sendable {
     // MARK: - Media Control & Now Playing (MediaRemote + macOS 15.4+ Push Fallback)
 
     public func togglePlayPause() {
-        _ = mrSendCommand?(2, nil) // kMRTogglePlayPause
+        if mrSendCommand?(2, nil) == true { // kMRTogglePlayPause
+            return
+        }
+        postSystemMediaKey(16) // NX_KEYTYPE_PLAY
     }
 
     public func nextTrack() {
-        _ = mrSendCommand?(4, nil) // kMRNextTrack
+        if mrSendCommand?(4, nil) == true { // kMRNextTrack
+            return
+        }
+        postSystemMediaKey(17) // NX_KEYTYPE_NEXT
     }
 
     public func previousTrack() {
-        _ = mrSendCommand?(5, nil) // kMRPreviousTrack
+        if mrSendCommand?(5, nil) == true { // kMRPreviousTrack
+            return
+        }
+        postSystemMediaKey(18) // NX_KEYTYPE_PREVIOUS
+    }
+
+    private func postSystemMediaKey(_ keyType: Int32) {
+        for isKeyDown in [true, false] {
+            let flags = NSEvent.ModifierFlags(rawValue: isKeyDown ? 0x0a00 : 0x0b00)
+            let data1 = (Int(keyType) << 16) | ((isKeyDown ? 0x0a : 0x0b) << 8)
+            if let ev = NSEvent.otherEvent(
+                with: .systemDefined,
+                location: .zero,
+                modifierFlags: flags,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 8,
+                data1: data1,
+                data2: -1
+            ) {
+                ev.cgEvent?.post(tap: .cghidEventTap)
+            }
+        }
     }
 
     public func seekMedia(normalizedProgress: Double) {

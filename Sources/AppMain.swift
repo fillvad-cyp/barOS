@@ -95,7 +95,7 @@ private final class GlobalHotKeyRegistrar: @unchecked Sendable {
 
 @MainActor
 final class BarOSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private static let fallbackVersion = "0.4.1"
+    private static let fallbackVersion = "0.4.2"
 
     private var renderer: BarOLEDMetalRenderer!
     private var session: TouchBarSessionController!
@@ -357,6 +357,7 @@ final class BarOSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         diag["activeGPUName"] = renderer.activeGPUName
         diag["hasDFRHardware"] = hasDFRHardware
         diag["touchBarPresented"] = session.isPresented
+        diag["touchBarWindowVisible"] = session.isCanvasWindowVisible
         diag["canvasWidth"] = Int(round(bounds.width))
         diag["canvasHeight"] = Int(round(bounds.height))
         diag["dfrPlacementWidth"] = Int(round(BarOSGetTouchBarPlacementSize().width))

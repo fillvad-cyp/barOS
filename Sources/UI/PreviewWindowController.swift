@@ -225,14 +225,21 @@ private final class ScaledPreviewCanvasHost: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = nativePoint(for: event)
-        let currentState = stateStore.state
-        let target = renderer.hitTestAction(at: pt, state: currentState)
         isDraggingMediaScrub = false
         releaseActiveInstrumentMouseInput()
 
-        if !currentState.instrument.isActive {
+        // Tap-to-skip: cancel any active transient HUD / Demo Aurora and execute the underlying target immediately.
+        let dismissed = stateStore.hasTransientAnimation ? stateStore.dismissTransientAnimations() : TransientAnimationSnapshot()
+        let currentState = stateStore.state
+        let target = renderer.hitTestAction(at: pt, state: currentState)
+
+        if !GestureEngine.isInstrumentSurfaceActive(currentState) {
             let normalizedX = Float(pt.x / Self.nativeSize.width)
             stateStore.triggerTouchRipple(normalizedX: normalizedX)
+        }
+
+        if case .telemetryPeek = dismissed.hadHUD, target == .telemetryPeek {
+            return
         }
 
         guard let delegate = stateStore.systemDelegate else { return }
@@ -737,6 +744,12 @@ public final class PreviewWindowController: NSWindowController, NSWindowDelegate
     }
 
     private func updateInstrumentsButtonAppearance(force: Bool = false) {
+        if activeDemo == .aurora && !stateStore.state.demoAuroraActive {
+            demoTimers.cancelAll()
+            activeDemo = .none
+            auroraButton.contentTintColor = nil
+        }
+
         let inst = stateStore.state.instrument
         let bpm = Int(inst.jam.bpm.rounded())
         let key = "\(inst.isActive)|\(inst.kind.rawValue)|\(inst.activeToneShortLabel)|\(bpm)|\(inst.jam.keyDisplayName)|\(activeDemo)"

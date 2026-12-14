@@ -41,6 +41,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
     private var localKeyDownMonitor: Any?
     private var keyEventTap: CFMachPort?
     private var keyEventTapSource: CFRunLoopSource?
+    private var keyTapMode: String = "none"
     private var keyDownEventsSeen: Int = 0
     private var lastHandledKeyTimestamp: TimeInterval = 0
     private var lastHandledKeyCode: UInt16 = 0xFFFF
@@ -488,6 +489,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
             "accessibilityTrusted": AXIsProcessTrusted(),
             "inputMonitoringTrusted": CGPreflightListenEventAccess(),
             "keyTapActive": (keyEventTap != nil),
+            "keyTapMode": keyTapMode,
             "keyDownEventsSeen": keyDownEventsSeen,
             "displayServicesLoaded": controls.isDisplayServicesLoaded(),
             "mediaRemoteLoaded": controls.isMediaRemoteLoaded(),
@@ -912,6 +914,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
         // whereas a pass-through .defaultTap CGEventTap works with Accessibility alone (0ms latency).
         installKeyEventTap()
         if keyEventTap == nil {
+            keyTapMode = "nsevent-monitor"
             globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 _ = self?.handleKeyDownEvent(event)
             }
@@ -926,7 +929,9 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
 
     private func installKeyEventTap() {
         tearDownKeyEventTap()
-        guard AXIsProcessTrusted() else { return }
+        let axTrusted = AXIsProcessTrusted()
+        let listenTrusted = CGPreflightListenEventAccess()
+        guard axTrusted || listenTrusted else { return }
 
         let mask = CGEventMask(1) << CGEventType.keyDown.rawValue
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
@@ -962,22 +967,44 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: callback,
-            userInfo: userInfo
-        ) else {
-            return
+        // 1. Prefer pass-through .defaultTap (works with Accessibility alone on macOS 15 Sequoia)
+        // 2. Fallback to .listenOnly (works with Input Monitoring alone)
+        var createdTap: CFMachPort?
+        var resolvedMode = "none"
+        if axTrusted {
+            if let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: userInfo
+            ) {
+                createdTap = tap
+                resolvedMode = "accessibility-tap"
+            }
         }
+        if createdTap == nil, listenTrusted {
+            if let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: userInfo
+            ) {
+                createdTap = tap
+                resolvedMode = "listen-tap"
+            }
+        }
+        guard let tap = createdTap else { return }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         keyEventTap = tap
         keyEventTapSource = source
+        keyTapMode = resolvedMode
     }
 
     private func tearDownKeyEventTap() {
@@ -990,6 +1017,7 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             keyEventTapSource = nil
         }
+        keyTapMode = "none"
     }
 
     /// Re-registers global NSEvent monitors after macOS Accessibility permission transitions
@@ -1423,6 +1451,17 @@ public final class LayerController: BarSystemDelegate, @unchecked Sendable {
     }
 
     private func pollPasteboardIfChanged(force: Bool) {
+        if keyEventTap == nil && (AXIsProcessTrusted() || CGPreflightListenEventAccess()) {
+            setupModifierMonitors()
+            if AXIsProcessTrusted() {
+                pollDockBadgesAsync()
+                NotificationCenter.default.post(
+                    name: Notification.Name("BarOSAccessibilityDidGrant"),
+                    object: nil
+                )
+            }
+        }
+
         let cfg = BarConfigStore.shared.current
         guard cfg.clipboardHistoryEnabled || cfg.microFXMode != .off else { return }
 

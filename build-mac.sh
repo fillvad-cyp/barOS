@@ -84,7 +84,7 @@ if [[ "${UNIVERSAL}" -eq 0 ]]; then
 fi
 
 SDK_PATH="$(xcrun --show-sdk-path)"
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${ROOT_DIR}/Resources/Info.plist" 2>/dev/null || echo '0.4.0')"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${ROOT_DIR}/Resources/Info.plist" 2>/dev/null || echo '0.4.2')"
 ARCH_TAG="$( [[ "${UNIVERSAL}" -eq 1 ]] && echo "universal" || echo "${TARGET_ARCH}" )"
 
 SWIFT_FILES=(
@@ -332,13 +332,20 @@ if [[ "${MAKE_DMG}" -eq 1 ]]; then
 fi
 
 echo "=== BUILD COMPLETE ==="
-lipo -info "${APP_DIR}/Contents/MacOS/BarOS" "${APP_DIR}/Contents/MacOS/barctl"
-ls -lh "${APP_DIR}/Contents/MacOS/BarOS" "${APP_DIR}/Contents/MacOS/barctl"
-du -sh "${APP_DIR}"
+VERIFY_APP="${APP_DIR}"
+if [[ "${NO_INSTALL}" -eq 0 ]]; then
+  # Remove the duplicate staged bundle inside build/ so macOS TCC Accessibility
+  # always resolves a single canonical /Applications/BarOS.app copy.
+  rm -rf "${APP_DIR}"
+  VERIFY_APP="${INSTALL_APP}"
+fi
+lipo -info "${VERIFY_APP}/Contents/MacOS/BarOS" "${VERIFY_APP}/Contents/MacOS/barctl"
+ls -lh "${VERIFY_APP}/Contents/MacOS/BarOS" "${VERIFY_APP}/Contents/MacOS/barctl"
+du -sh "${VERIFY_APP}"
 if [[ "${MAKE_ZIP}" -eq 1 ]]; then
   ls -lh "${BUILD_DIR}/BarOS-${VERSION}-${ARCH_TAG}.zip"
 fi
 if [[ "${MAKE_DMG}" -eq 1 ]]; then
   ls -lh "${BUILD_DIR}/BarOS-${VERSION}-${ARCH_TAG}.dmg"
 fi
-otool -L "${APP_DIR}/Contents/MacOS/BarOS" | head -n 20
+otool -L "${VERIFY_APP}/Contents/MacOS/BarOS" | head -n 20

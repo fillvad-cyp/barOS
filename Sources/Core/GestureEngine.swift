@@ -46,7 +46,7 @@ public final class GestureEngine: @unchecked Sendable {
     public static let twoFingerTapMaxMovement: CGFloat = 14.0
 
     /// Horizontal centroid travel (points) to promote a 2-finger hold into a volume slide.
-    private static let twoFingerSlideThreshold: CGFloat = 9.0
+    private static let twoFingerSlideThreshold: CGFloat = 6.0
 
     /// Maximum duration (seconds) for a 3-finger tap.
     public static let threeFingerTapMaxDuration: TimeInterval = 0.260
@@ -55,7 +55,7 @@ public final class GestureEngine: @unchecked Sendable {
     public static let threeFingerTapMaxMovement: CGFloat = 14.0
 
     /// Horizontal centroid travel (points) to promote a 3-finger hold into a brightness slide.
-    private static let threeFingerSlideThreshold: CGFloat = 9.0
+    private static let threeFingerSlideThreshold: CGFloat = 6.0
 
     /// Maximum duration (seconds) for a 4-finger tap.
     public static let fourFingerTapMaxDuration: TimeInterval = 0.280
@@ -63,8 +63,14 @@ public final class GestureEngine: @unchecked Sendable {
     /// Maximum displacement (points) for a 4-finger tap.
     public static let fourFingerTapMaxMovement: CGFloat = 16.0
 
+    /// Horizontal travel (points) at 4+ fingers that promotes an accidental 4th-finger graze into a brightness slide.
+    private static let fourFingerSlideFallbackThreshold: CGFloat = 18.0
+
     /// Minimum contact duration (seconds) for a 1-finger tap (rejects < 35ms grazing touches).
     public static let minSingleTapDuration: TimeInterval = 0.035
+
+    /// Lighter contact duration floor (seconds) when tapping to skip an active transient HUD / animation.
+    private static let minSkipTapDuration: TimeInterval = 0.020
 
     /// Palm-rejection window (seconds) after typing during which 1-finger taps are ignored.
     public static let typingPalmRejectWindow: TimeInterval = 0.140
@@ -209,6 +215,18 @@ public final class GestureEngine: @unchecked Sendable {
         publishTouchState(activeCount: 0, centroidX: nil, barWidth: Self.fallbackBarWidth)
     }
 
+    /// Returns `true` ONLY when a Musical Instruments screen is the currently visible interactive
+    /// Touch Bar surface (the sole exception where system 2F/3F/4F gestures are bypassed).
+    /// When Handy Split/Full or Demo Aurora overlays the bar, global gestures remain active.
+    public static func isInstrumentSurfaceActive(_ state: BarRenderState) -> Bool {
+        guard state.instrument.isActive else { return false }
+        if state.demoAuroraActive { return false }
+        if state.handy.mode != .hidden && state.handy.displayStyle != .edge {
+            return false
+        }
+        return true
+    }
+
     @MainActor
     public func handleTouchesBegan(with event: NSEvent, in view: NSView) {
         let now = eventTimestamp(event)
@@ -216,7 +234,7 @@ public final class GestureEngine: @unchecked Sendable {
         lastBarWidth = barWidth
 
         let currentState = stateStore.state
-        if currentState.instrument.isActive {
+        if Self.isInstrumentSurfaceActive(currentState) {
             handleInstrumentTouchesBegan(with: event, in: view, state: currentState, now: now, barWidth: barWidth)
             return
         }
@@ -278,12 +296,24 @@ public final class GestureEngine: @unchecked Sendable {
                 fourFingerStartCentroidX = cx
                 fourFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
                 lastCentroidX = cx
+            case .multiFingerSettling:
+                if !began.isEmpty {
+                    mode = .fourFingerPending
+                    sessionStartTime = now
+                    maxFingerCountInSession = count
+                    let cx = currentCentroidX()
+                    fourFingerStartCentroidX = cx
+                    fourFingerMaxMovement = 0
+                    lastCentroidX = cx
+                } else {
+                    lastCentroidX = currentCentroidX()
+                }
             case .twoFingerVolumeSlide:
                 // Already sliding volume -> smoothly promote to brightness slide (not a 4F tap).
                 mode = .threeFingerBrightnessSlide
                 lastCentroidX = currentCentroidX()
                 lastHapticBrightnessAnchor = nil
-            case .threeFingerBrightnessSlide, .fourFingerPending, .multiFingerSettling:
+            case .threeFingerBrightnessSlide, .fourFingerPending:
                 lastCentroidX = currentCentroidX()
             }
         } else if count == 3 {
@@ -297,12 +327,25 @@ public final class GestureEngine: @unchecked Sendable {
                 threeFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
                 lastCentroidX = cx
                 lastHapticBrightnessAnchor = nil
+            case .multiFingerSettling:
+                if !began.isEmpty {
+                    mode = .threeFingerPending
+                    sessionStartTime = now
+                    maxFingerCountInSession = 3
+                    let cx = currentCentroidX()
+                    threeFingerStartCentroidX = cx
+                    threeFingerMaxMovement = 0
+                    lastCentroidX = cx
+                    lastHapticBrightnessAnchor = nil
+                } else {
+                    lastCentroidX = currentCentroidX()
+                }
             case .twoFingerVolumeSlide:
                 // Escalating from an active 2F slide -> promote directly to 3F brightness slide.
                 mode = .threeFingerBrightnessSlide
                 lastCentroidX = currentCentroidX()
                 lastHapticBrightnessAnchor = nil
-            case .threeFingerPending, .threeFingerBrightnessSlide, .fourFingerPending, .multiFingerSettling:
+            case .threeFingerPending, .threeFingerBrightnessSlide, .fourFingerPending:
                 lastCentroidX = currentCentroidX()
             }
         } else if count == 2 {
@@ -314,7 +357,20 @@ public final class GestureEngine: @unchecked Sendable {
                 twoFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
                 lastCentroidX = cx
                 lastHapticVolumeAnchor = nil
-            case .twoFingerPending, .twoFingerVolumeSlide, .threeFingerPending, .threeFingerBrightnessSlide, .fourFingerPending, .multiFingerSettling:
+            case .multiFingerSettling:
+                if !began.isEmpty {
+                    mode = .twoFingerPending
+                    sessionStartTime = now
+                    maxFingerCountInSession = 2
+                    let cx = currentCentroidX()
+                    twoFingerStartCentroidX = cx
+                    twoFingerMaxMovement = 0
+                    lastCentroidX = cx
+                    lastHapticVolumeAnchor = nil
+                } else {
+                    lastCentroidX = currentCentroidX()
+                }
+            case .twoFingerPending, .twoFingerVolumeSlide, .threeFingerPending, .threeFingerBrightnessSlide, .fourFingerPending:
                 lastCentroidX = currentCentroidX()
             }
         } else if count == 1 && mode == .idle {
@@ -335,11 +391,12 @@ public final class GestureEngine: @unchecked Sendable {
 
     @MainActor
     public func handleTouchesMoved(with event: NSEvent, in view: NSView) {
+        let now = eventTimestamp(event)
         let barWidth = effectiveBarWidth(for: view)
         lastBarWidth = barWidth
 
         let currentState = stateStore.state
-        if currentState.instrument.isActive {
+        if Self.isInstrumentSurfaceActive(currentState) {
             handleInstrumentTouchesMoved(with: event, in: view, state: currentState, barWidth: barWidth)
             return
         }
@@ -366,7 +423,7 @@ public final class GestureEngine: @unchecked Sendable {
                 activeTouches[id] = TrackedTouch(
                     startLocation: loc,
                     currentLocation: loc,
-                    startTime: eventTimestamp(event),
+                    startTime: now,
                     maxDistanceFromStart: 0
                 )
             }
@@ -389,7 +446,31 @@ public final class GestureEngine: @unchecked Sendable {
 
         switch mode {
         case .idle:
-            break
+            // Recover gracefully if touchesBegan was missed (e.g. Touch Bar wake or window focus switch).
+            sessionStartTime = now
+            maxFingerCountInSession = count
+            lastCentroidX = centroidX
+            if count >= 4 {
+                mode = .fourFingerPending
+                fourFingerStartCentroidX = centroidX
+                fourFingerMaxMovement = 0
+            } else if count == 3 {
+                mode = .threeFingerPending
+                threeFingerStartCentroidX = centroidX
+                threeFingerMaxMovement = 0
+                lastHapticBrightnessAnchor = nil
+            } else if count == 2 {
+                mode = .twoFingerPending
+                twoFingerStartCentroidX = centroidX
+                twoFingerMaxMovement = 0
+                lastHapticVolumeAnchor = nil
+            } else if count == 1, let only = activeTouches.values.first {
+                mode = .singleFingerCandidate
+                singleTouchStartLocation = only.startLocation
+                singleTouchStartTime = only.startTime
+                singleTouchMaxMovement = only.maxDistanceFromStart
+                initialSingleTarget = renderer.hitTestAction(at: only.startLocation, state: stateStore.state)
+            }
 
         case .singleFingerCandidate:
             if count == 1, let only = activeTouches.values.first {
@@ -404,10 +485,16 @@ public final class GestureEngine: @unchecked Sendable {
                 }
                 if case .mediaScrub = initialSingleTarget, abs(dx) >= Self.mediaScrubDragThreshold {
                     cancelAppLongPress()
+                    if stateStore.hasTransientAnimation {
+                        stateStore.dismissTransientAnimations()
+                    }
                     mode = .mediaScrubbing
                     performMediaScrub(at: only.currentLocation, in: view)
                 } else if case .mediaPlayPause = initialSingleTarget, abs(dx) >= Self.mediaTrackSwipeThreshold {
                     cancelAppLongPress()
+                    if stateStore.hasTransientAnimation {
+                        stateStore.dismissTransientAnimations()
+                    }
                     triggerMediaTrackSwipe(dx: dx)
                     mode = .multiFingerSettling
                 }
@@ -458,7 +545,8 @@ public final class GestureEngine: @unchecked Sendable {
                 lastCentroidX = centroidX
                 lastHapticBrightnessAnchor = nil
             } else if count == 2 {
-                let centroidTravel = abs(centroidX - twoFingerStartCentroidX)
+                let dxFromStart = centroidX - twoFingerStartCentroidX
+                let centroidTravel = abs(dxFromStart)
                 let fingerMax = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
                 twoFingerMaxMovement = max(twoFingerMaxMovement, max(centroidTravel, fingerMax))
 
@@ -466,6 +554,10 @@ public final class GestureEngine: @unchecked Sendable {
                     mode = .twoFingerVolumeSlide
                     lastCentroidX = centroidX
                     lastHapticVolumeAnchor = nil
+                    let initialDelta = Float(dxFromStart / sweepWidth)
+                    if abs(initialDelta) > 0.0001 {
+                        applyVolumeSlide(delta: initialDelta)
+                    }
                 }
             }
 
@@ -490,7 +582,8 @@ public final class GestureEngine: @unchecked Sendable {
                 fourFingerMaxMovement = max(threeFingerMaxMovement, activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0)
                 lastCentroidX = centroidX
             } else if count == 3 {
-                let centroidTravel = abs(centroidX - threeFingerStartCentroidX)
+                let dxFromStart = centroidX - threeFingerStartCentroidX
+                let centroidTravel = abs(dxFromStart)
                 let fingerMax = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
                 threeFingerMaxMovement = max(threeFingerMaxMovement, max(centroidTravel, fingerMax))
 
@@ -498,6 +591,10 @@ public final class GestureEngine: @unchecked Sendable {
                     mode = .threeFingerBrightnessSlide
                     lastCentroidX = centroidX
                     lastHapticBrightnessAnchor = nil
+                    let initialDelta = Float(dxFromStart / sweepWidth)
+                    if abs(initialDelta) > 0.0001 {
+                        applyBrightnessSlide(delta: initialDelta)
+                    }
                 }
             }
 
@@ -513,13 +610,54 @@ public final class GestureEngine: @unchecked Sendable {
 
         case .fourFingerPending:
             if count >= 4 {
-                let centroidTravel = abs(centroidX - fourFingerStartCentroidX)
+                let dxFromStart = centroidX - fourFingerStartCentroidX
+                let centroidTravel = abs(dxFromStart)
                 let fingerMax = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
                 fourFingerMaxMovement = max(fourFingerMaxMovement, max(centroidTravel, fingerMax))
+                // If an accidental 4th finger grazed during a horizontal brightness slide, promote cleanly.
+                if centroidTravel >= Self.fourFingerSlideFallbackThreshold {
+                    mode = .threeFingerBrightnessSlide
+                    lastCentroidX = centroidX
+                    lastHapticBrightnessAnchor = nil
+                    let initialDelta = Float(dxFromStart / sweepWidth)
+                    if abs(initialDelta) > 0.0001 {
+                        applyBrightnessSlide(delta: initialDelta)
+                    }
+                }
+            } else if count == 3 {
+                mode = .threeFingerPending
+                threeFingerStartCentroidX = centroidX
+                threeFingerMaxMovement = 0
+                lastCentroidX = centroidX
+                lastHapticBrightnessAnchor = nil
             }
 
         case .multiFingerSettling:
-            break
+            // Keep 1-finger lifts suppressed (prevents accidental taps after multi-finger gestures),
+            // but immediately re-engage 2F volume or 3F brightness slides if fingers slide again.
+            if count == 2 {
+                let dx = centroidX - lastCentroidX
+                if abs(dx) >= Self.twoFingerSlideThreshold {
+                    mode = .twoFingerVolumeSlide
+                    lastCentroidX = centroidX
+                    lastHapticVolumeAnchor = nil
+                    let delta = Float(dx / sweepWidth)
+                    if abs(delta) > 0.0001 {
+                        applyVolumeSlide(delta: delta)
+                    }
+                }
+            } else if count >= 3 {
+                let dx = centroidX - lastCentroidX
+                if abs(dx) >= Self.threeFingerSlideThreshold {
+                    mode = .threeFingerBrightnessSlide
+                    lastCentroidX = centroidX
+                    lastHapticBrightnessAnchor = nil
+                    let delta = Float(dx / sweepWidth)
+                    if abs(delta) > 0.0001 {
+                        applyBrightnessSlide(delta: delta)
+                    }
+                }
+            }
         }
 
         publishTouchState(activeCount: count, centroidX: centroidX, barWidth: barWidth)
@@ -532,7 +670,7 @@ public final class GestureEngine: @unchecked Sendable {
         lastBarWidth = barWidth
 
         let currentState = stateStore.state
-        if currentState.instrument.isActive {
+        if Self.isInstrumentSurfaceActive(currentState) {
             handleInstrumentTouchesEnded(with: event, in: view, state: currentState, barWidth: barWidth)
             return
         }
@@ -670,11 +808,12 @@ public final class GestureEngine: @unchecked Sendable {
         lastBarWidth = barWidth
 
         let currentState = stateStore.state
-        if currentState.instrument.isActive || hasActiveInstrumentState {
+        let instrumentVisible = Self.isInstrumentSurfaceActive(currentState)
+        if instrumentVisible || hasActiveInstrumentState {
             handleInstrumentTouchesCancelled(
                 with: event,
                 in: view,
-                isInstrumentActive: currentState.instrument.isActive,
+                isInstrumentActive: instrumentVisible,
                 barWidth: barWidth
             )
             return
@@ -747,6 +886,13 @@ public final class GestureEngine: @unchecked Sendable {
         pruneStaleInstrumentTouches(keeping: touchingIDs)
 
         let began = directTouches(from: event, matching: .began, in: view)
+        var liveState = state
+        if !began.isEmpty && stateStore.hasTransientAnimation {
+            // Tap-to-skip any instrument switch / Autotune / Jam Sync toast immediately so the
+            // very first touch plays the note/pad/control with zero waiting.
+            stateStore.dismissTransientAnimations()
+            liveState = stateStore.state
+        }
         var didTriggerHaptic = false
 
         for touch in began {
@@ -765,7 +911,7 @@ public final class GestureEngine: @unchecked Sendable {
                 instrumentPendingControlTouch = nil
             }
 
-            let target = renderer.hitTestAction(at: loc, state: state)
+            let target = renderer.hitTestAction(at: loc, state: liveState)
             switch target {
             case .pianoKey(let note):
                 instrumentPlayingTouchIDs.insert(id)
@@ -1325,7 +1471,15 @@ public final class GestureEngine: @unchecked Sendable {
     // MARK: - Gesture Actions
 
     @MainActor
+    private func clearDemoAuroraIfActive() {
+        if stateStore.state.demoAuroraActive {
+            stateStore.update { $0.demoAuroraActive = false }
+        }
+    }
+
+    @MainActor
     private func applyVolumeSlide(delta: Float) {
+        clearDemoAuroraIfActive()
         guard let delegate = stateStore.systemDelegate else { return }
         let result = delegate.adjustVolume(delta: delta)
         let clampedLevel = max(0.0, min(1.0, result.level))
@@ -1345,6 +1499,7 @@ public final class GestureEngine: @unchecked Sendable {
 
     @MainActor
     private func applyBrightnessSlide(delta: Float) {
+        clearDemoAuroraIfActive()
         guard let delegate = stateStore.systemDelegate else { return }
         let level = max(0.0, min(1.0, delegate.adjustBrightness(delta: delta)))
         stateStore.showHUD(.brightness(level: level))
@@ -1363,6 +1518,7 @@ public final class GestureEngine: @unchecked Sendable {
 
     @MainActor
     private func triggerTwoFingerTapPlayPause() {
+        clearDemoAuroraIfActive()
         let currentMedia = stateStore.state.media
         stateStore.systemDelegate?.togglePlayPause()
         performLightHaptic()
@@ -1378,6 +1534,7 @@ public final class GestureEngine: @unchecked Sendable {
 
     @MainActor
     private func triggerThreeFingerTap() {
+        clearDemoAuroraIfActive()
         guard let delegate = stateStore.systemDelegate else { return }
         delegate.handleThreeFingerTap()
         performLightHaptic()
@@ -1385,6 +1542,7 @@ public final class GestureEngine: @unchecked Sendable {
 
     @MainActor
     private func triggerFourFingerTap() {
+        clearDemoAuroraIfActive()
         guard let delegate = stateStore.systemDelegate else { return }
         delegate.handleFourFingerTap()
         performLightHaptic()
@@ -1546,25 +1704,50 @@ public final class GestureEngine: @unchecked Sendable {
     @MainActor
     private func handleSingleFingerTapRelease(at releasePoint: CGPoint, barWidth: CGFloat, now: TimeInterval) {
         let contactDuration = now - singleTouchStartTime
+        let hasTransient = stateStore.hasTransientAnimation
 
         // Anti-typo palm rejection (1-finger taps ONLY; never blocks multi-finger gestures).
-        if contactDuration < Self.minSingleTapDuration {
+        // When skipping an active transient HUD / animation, use a lighter graze floor and don't
+        // suppress intentional taps right after shortcuts or hotkeys.
+        let minDuration = hasTransient ? Self.minSkipTapDuration : Self.minSingleTapDuration
+        if contactDuration < minDuration {
             return
         }
-        if isSuppressedByRecentTyping(touchStart: singleTouchStartTime, touchEnd: now) {
+        if !hasTransient && isSuppressedByRecentTyping(touchStart: singleTouchStartTime, touchEnd: now) {
             return
         }
         if singleTouchMaxMovement > Self.singleTapMaxMovement {
             return
         }
 
-        let currentState = stateStore.state
-        var target = renderer.hitTestAction(at: releasePoint, state: currentState)
-        if target == .none && singleTouchMaxMovement < 10.0 {
+        // Tap-to-skip: immediately dismiss any active HUD overlay or Demo Aurora, then pass
+        // straight through to execute the underlying target at the same tap coordinate.
+        let dismissed = hasTransient ? stateStore.dismissTransientAnimations() : TransientAnimationSnapshot()
+
+        let settledState = stateStore.state
+        var target = renderer.hitTestAction(at: releasePoint, state: settledState)
+        if target == .none && singleTouchMaxMovement < 12.0 {
             target = initialSingleTarget
         }
 
-        guard target != .none else { return }
+        // Toggle-close ergonomics: if tapping the telemetry strip while Telemetry Peek is open,
+        // dismissing the peek IS the desired action (avoid immediately re-opening it).
+        if case .telemetryPeek = dismissed.hadHUD, target == .telemetryPeek {
+            let normalizedX = Float(max(0.0, min(1.0, releasePoint.x / max(1.0, barWidth))))
+            stateStore.triggerTouchRipple(normalizedX: normalizedX)
+            performLightHaptic()
+            return
+        }
+
+        if target == .none {
+            if dismissed.wasActive {
+                let normalizedX = Float(max(0.0, min(1.0, releasePoint.x / max(1.0, barWidth))))
+                stateStore.triggerTouchRipple(normalizedX: normalizedX)
+                performLightHaptic()
+            }
+            return
+        }
+
         executeHitTarget(target, at: releasePoint, barWidth: barWidth, triggerRipple: true)
     }
 

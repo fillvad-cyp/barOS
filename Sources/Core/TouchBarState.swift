@@ -860,6 +860,20 @@ public extension BarSystemDelegate {
     func djPadRelease(index: Int) {}
 }
 
+public struct TransientAnimationSnapshot: Equatable, Sendable {
+    public let hadHUD: HUDFeedback
+    public let hadDemoAurora: Bool
+
+    public var wasActive: Bool {
+        hadHUD != .none || hadDemoAurora
+    }
+
+    public init(hadHUD: HUDFeedback = .none, hadDemoAurora: Bool = false) {
+        self.hadHUD = hadHUD
+        self.hadDemoAurora = hadDemoAurora
+    }
+}
+
 private struct UncheckedStateMutator: @unchecked Sendable {
     let apply: (inout BarRenderState) -> Void
 }
@@ -1007,6 +1021,28 @@ public final class BarStateStore: @unchecked Sendable {
         }
     }
 
+    /// Returns `true` when any transient HUD overlay (toast, volume/brightness slider, charging wave,
+    /// audio output wave, telemetry peek) or Demo Aurora animation is currently visible.
+    public var hasTransientAnimation: Bool {
+        lock.lock()
+        let active = (_state.hud != .none && _state.hudAlpha > 0.001) || _state.demoAuroraActive
+        lock.unlock()
+        return active
+    }
+
+    /// Immediately cancels any active transient HUD overlay or Demo Aurora animation so a tap
+    /// can skip straight to the settled underlying layer and execute the tapped action in one tap.
+    @discardableResult
+    public func dismissTransientAnimations() -> TransientAnimationSnapshot {
+        if Thread.isMainThread {
+            return performDismissTransientAnimationsOnMain()
+        } else {
+            return DispatchQueue.main.sync {
+                performDismissTransientAnimationsOnMain()
+            }
+        }
+    }
+
     public func needsContinuousAnimation() -> Bool {
         let current = state
         return Self.evaluateContinuousAnimation(for: current)
@@ -1147,6 +1183,41 @@ public final class BarStateStore: @unchecked Sendable {
 
         let needsAnim = Self.evaluateContinuousAnimation(for: next)
         notifyObservers(needsAnim: needsAnim)
+    }
+
+    private func performDismissTransientAnimationsOnMain() -> TransientAnimationSnapshot {
+        lock.lock()
+        let previous = _state
+        var next = previous
+        lock.unlock()
+
+        let hadHUD: HUDFeedback = (previous.hud != .none && previous.hudAlpha > 0.001) ? previous.hud : .none
+        let hadDemo = previous.demoAuroraActive
+        let snapshot = TransientAnimationSnapshot(hadHUD: hadHUD, hadDemoAurora: hadDemo)
+
+        let needsClear = hadHUD != .none
+            || hadDemo
+            || previous.hud != .none
+            || previous.hudAlpha > 0
+            || hudEnvelopeActive
+
+        guard needsClear else {
+            return snapshot
+        }
+
+        next.hud = .none
+        next.hudAlpha = 0
+        next.demoAuroraActive = false
+        hudEnvelopeActive = false
+        cancelHUDFallback()
+
+        lock.lock()
+        _state = next
+        lock.unlock()
+
+        let needsAnim = Self.evaluateContinuousAnimation(for: next)
+        notifyObservers(needsAnim: needsAnim)
+        return snapshot
     }
 
     private func scheduleHUDFallbackIfNeeded() {

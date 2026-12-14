@@ -333,8 +333,6 @@ private enum CenterHitKind: Equatable {
 private struct HitLayoutSignature: Equatable {
     let widthPt: Int
     let heightPt: Int
-    let hudBlocking: Bool
-    let demoAuroraBlocking: Bool
     let handyAuroraStyle: HandyDisplayStyle?
     let instrumentActive: Bool
     let instrumentKind: InstrumentKind
@@ -3011,13 +3009,13 @@ public final class BarOLEDMetalRenderer: BarRendererProtocol, @unchecked Sendabl
     // MARK: - Hit-Testing Cache Synchronization
 
     private func syncHitZonesIfNeeded(for state: BarRenderState, notifVisible: Bool) {
-        let hudBlocking = isHUDActive(state)
-        let demoBlocking = state.demoAuroraActive && state.handy.mode == .hidden
-        let handyAuroraStyle: HandyDisplayStyle? = (state.handy.mode != .hidden && state.handy.displayStyle != .edge && !state.demoAuroraActive)
+        // Always compute the true underlying hit zones even while a transient HUD overlay or
+        // Demo Aurora animation is showing, enabling instant 1-tap skip + immediate action pass-through.
+        let handyAuroraStyle: HandyDisplayStyle? = (state.handy.mode != .hidden && state.handy.displayStyle != .edge)
             ? state.handy.displayStyle
             : nil
-        let instrumentActive = state.instrument.isActive && handyAuroraStyle == nil && !demoBlocking
-        let edgeHandyActive = isEdgeWaveActive(state)
+        let instrumentActive = state.instrument.isActive && handyAuroraStyle == nil
+        let edgeHandyActive = (state.handy.mode != .hidden && state.handy.displayStyle == .edge && !state.instrument.isActive)
         let (_, centerHit) = resolveCenterWidget(state: state, notifVisible: notifVisible)
         let layout = computeBaseZones(for: currentBounds, state: state)
         let clockReserveW = pinnedClockWidth(for: state)
@@ -3025,8 +3023,6 @@ public final class BarOLEDMetalRenderer: BarRendererProtocol, @unchecked Sendabl
         let sig = HitLayoutSignature(
             widthPt: Int(round(currentBounds.width)),
             heightPt: Int(round(currentBounds.height)),
-            hudBlocking: hudBlocking,
-            demoAuroraBlocking: demoBlocking,
             handyAuroraStyle: handyAuroraStyle,
             instrumentActive: instrumentActive,
             instrumentKind: state.instrument.kind,
@@ -3049,12 +3045,6 @@ public final class BarOLEDMetalRenderer: BarRendererProtocol, @unchecked Sendabl
         lastHitLayoutSignature = sig
 
         var zones: [StoredHitZone] = []
-
-        // HUD or Demo Aurora blocks underlying touch targets
-        if hudBlocking || demoBlocking {
-            cachedHitZones = []
-            return
-        }
 
         // Handy .split or .full interactive controls
         if let style = handyAuroraStyle {

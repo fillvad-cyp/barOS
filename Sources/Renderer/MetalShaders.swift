@@ -429,13 +429,14 @@ static inline float3 evalSingleMicroFX(
             ? exp(-(travel - dist) * 10.2f)
             : exp(-(dist - travel) * 42.0f);
 
-        float edgeCore = 1.0f - smoothstep(2.4f, 6.2f, py);
-        float edgeHalo = exp(-max(0.0f, py - 2.0f) * 0.105f);
-        float veil = exp(-wDist * wDist * 96.0f) * exp(-abs(uv.y - 0.34f) * 2.8f);
+        float edgeCore = 1.0f - smoothstep(2.8f, 8.0f, py);
+        float edgeHalo = exp(-max(0.0f, py - 2.0f) * 0.055f);
+        float topEcho = (1.0f - smoothstep(1.5f, 4.5f, pyTop)) * 0.42f;
+        float veil = exp(-wDist * wDist * 64.0f) * exp(-abs(uv.y - 0.46f) * 2.1f);
 
         float3 c = float3(0.0f);
-        c += hotCol * (sparkCore * 1.44f + crest * edgeCore * 1.38f);
-        c += col * (sparkHalo * 0.64f + (wake * edgeCore * 1.02f + (crest * 0.78f + wake * 0.38f) * edgeHalo + veil * 0.42f));
+        c += hotCol * (sparkCore * 1.55f + crest * (edgeCore * 1.48f + topEcho * 0.85f));
+        c += col * (sparkHalo * 0.82f + (wake * edgeCore * 1.15f + (crest * 1.05f + wake * 0.56f) * edgeHalo + veil * 0.68f + wake * topEcho * 0.45f));
 
         // 2 (cmdEnterWave): twin harmonic crest + crisp top-edge mirror glint
         if (kind == 2) {
@@ -548,12 +549,13 @@ static inline float3 evalSingleMicroFX(
         float tail = (dx <= 0.0f) ? exp(dx * 6.8f) : exp(-dx * 48.0f);
         float bead = exp(-dx * dx * 1150.0f);
 
-        float razorLine = 1.0f - smoothstep(2.2f, 5.6f, py);
-        float upGlow = exp(-max(0.0f, py - 1.8f) * 0.125f) * 0.54f;
-        float centerVeil = exp(-dx * dx * 180.0f) * exp(-abs(uv.y - 0.36f) * 3.0f) * 0.34f;
+        float razorLine = 1.0f - smoothstep(2.6f, 7.6f, py);
+        float upGlow = exp(-max(0.0f, py - 2.0f) * 0.062f) * 0.76f;
+        float topEcho = (1.0f - smoothstep(1.5f, 4.2f, pyTop)) * 0.36f;
+        float centerVeil = exp(-dx * dx * 120.0f) * exp(-abs(uv.y - 0.45f) * 2.2f) * 0.56f;
 
-        float3 c = col * (tail * (razorLine * 1.22f + upGlow) + centerVeil)
-                 + hotCol * (bead * (razorLine * 1.56f + upGlow * 1.25f));
+        float3 c = col * (tail * (razorLine * 1.28f + upGlow + topEcho * 0.55f) + centerVeil)
+                 + hotCol * (bead * (razorLine * 1.62f + upGlow * 1.35f + topEcho));
 
         return c * env * intensity;
     }
@@ -571,12 +573,13 @@ static inline float3 evalSingleMicroFX(
         float tail = (behind >= 0.0f) ? exp(-behind * 7.2f) : exp(behind * 48.0f);
         float bead = exp(-behind * behind * 1150.0f);
 
-        float razorLine = 1.0f - smoothstep(2.2f, 5.6f, py);
-        float upGlow = exp(-max(0.0f, py - 1.8f) * 0.125f) * 0.54f;
-        float centerVeil = exp(-behind * behind * 180.0f) * exp(-abs(uv.y - 0.36f) * 3.0f) * 0.34f;
+        float razorLine = 1.0f - smoothstep(2.6f, 7.6f, py);
+        float upGlow = exp(-max(0.0f, py - 2.0f) * 0.062f) * 0.76f;
+        float topEcho = (1.0f - smoothstep(1.5f, 4.2f, pyTop)) * 0.36f;
+        float centerVeil = exp(-behind * behind * 120.0f) * exp(-abs(uv.y - 0.45f) * 2.2f) * 0.56f;
 
-        float3 c = col * (tail * (razorLine * 1.22f + upGlow) + centerVeil)
-                 + hotCol * (bead * (razorLine * 1.52f + upGlow * 1.22f));
+        float3 c = col * (tail * (razorLine * 1.28f + upGlow + topEcho * 0.55f) + centerVeil)
+                 + hotCol * (bead * (razorLine * 1.58f + upGlow * 1.32f + topEcho));
 
         return c * env * intensity;
     }
@@ -661,12 +664,13 @@ static inline float3 evalSingleMicroFX(
         float hCore = exp(-(qSharp * qSharp));
         float hBloom = exp(-(qSoft * qSoft));
 
-        float bottomCore = 1.0f - smoothstep(2.4f, 6.2f, py);
-        float upBloom = exp(-max(0.0f, py - 2.0f) * 0.108f);
-        float centerVeil = hCore * exp(-abs(uv.y - 0.32f) * 3.6f) * 0.24f;
+        float bottomCore = 1.0f - smoothstep(3.0f, 8.8f, py);
+        float upBloom = exp(-max(0.0f, py - 2.5f) * 0.052f);
+        float centerVeil = hCore * exp(-abs(uv.y - 0.45f) * 2.2f) * 0.58f;
+        float topSpark = hCore * (1.0f - smoothstep(1.2f, 4.0f, pyTop)) * 0.35f;
 
-        float3 c = hotCol * (hCore * bottomCore * 1.26f)
-                 + col * (hBloom * bottomCore * 0.68f + hBloom * upBloom * 0.52f + centerVeil);
+        float3 c = hotCol * (hCore * bottomCore * 1.55f + topSpark)
+                 + col * (hBloom * bottomCore * 0.92f + hBloom * upBloom * 0.85f + centerVeil);
 
         return c * env * intensity;
     }
