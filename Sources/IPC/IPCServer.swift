@@ -2,15 +2,29 @@ import CoreFoundation
 import Darwin
 import Foundation
 
-/// Zero-idle-CPU Unix domain socket NDJSON IPC server for BarOS.
-/// Listens on `/tmp/touchbar-os.sock` (mode `0600`) via GCD kqueue read sources.
+/// Zero-idle-CPU Unix domain socket NDJSON IPC server for BarOS (protocol v0.4.0).
+/// Listens on `/tmp/touchbar-os.sock` (or `$BAROS_SOCK`, mode `0600`) via GCD kqueue read sources,
+/// with bidirectional non-blocking event streaming back to subscribed clients (e.g. Handy 2.0).
 public final class BarIPCServer: @unchecked Sendable {
+    public static let protocolVersion = "0.4.0"
+    public static let defaultSocketPath = "/tmp/touchbar-os.sock"
+
     public let socketPath: String
 
-    private static let protocolVersion = "0.1.0"
+    /// Invoked on the main thread when a client sends `{"type":"doctor"}`.
+    /// Returned keys are merged with core IPC fields (`ok`, `version`, `socketPath`, `layer`, `animating`, `connectedClients`).
+    public var onDoctorRequest: (() -> [String: Any])?
+
+    /// Invoked on the main thread when a client sends `{"type":"instrument",...}`, legacy `{"type":"piano",...}`, or clears `"instrument"`.
+    public var onInstrumentRequest: ((_ action: String, _ kind: InstrumentKind?) -> Void)?
+
+    /// Invoked on the main thread after `{"type":"config",...}` reloads or updates `BarConfigStore`.
+    public var onConfigReload: (() -> Void)?
+
     private static let maxLineBytes = 65_536
     private static let handyRecordingTimeoutSeconds: TimeInterval = 10.0
     private static let progressCompletionClearSeconds: TimeInterval = 1.2
+    private static let notifyZeroUnreadExpireSeconds: TimeInterval = 30.0
 
     private let queue = DispatchQueue(label: "com.baros.ipc", qos: .utility)
     private let queueKey = DispatchSpecificKey<UInt8>()
@@ -21,13 +35,19 @@ public final class BarIPCServer: @unchecked Sendable {
     private var nextClientId: UInt64 = 1
     private var connections: [UInt64: ClientConnection] = [:]
 
-    // Failsafe and completion timers (only scheduled while active — 0% CPU when idle).
+    // Failsafe and expiration timers (one-shot only while active — 0% CPU when idle).
     private var lastHandyMode: HandyMode = .hidden
     private var handyTimeoutGeneration: UInt64 = 0
     private var handyTimeoutWorkItem: DispatchWorkItem?
 
+    private var handyPostClearGeneration: UInt64 = 0
+    private var handyPostClearWorkItem: DispatchWorkItem?
+
     private var progressClearGeneration: UInt64 = 0
     private var progressClearWorkItem: DispatchWorkItem?
+
+    private var notifyExpireGeneration: UInt64 = 0
+    private var notifyExpireWorkItem: DispatchWorkItem?
 
     private final class ClientConnection {
         let id: UInt64
@@ -39,6 +59,7 @@ public final class BarIPCServer: @unchecked Sendable {
         var sourceCancelled = false
         var pendingResponses = 0
         var fdClosed = false
+        var subscribedEvents: Set<String> = []
 
         init(id: UInt64, fd: Int32) {
             self.id = id
@@ -53,8 +74,29 @@ public final class BarIPCServer: @unchecked Sendable {
         let animating: Bool
     }
 
-    public init(socketPath: String = "/tmp/touchbar-os.sock") {
-        self.socketPath = socketPath
+    private struct SubscribeAckResponse: Encodable, Sendable {
+        let ok: Bool
+        let subscribed: [String]
+    }
+
+    private struct HandyActionEvent: Encodable, Sendable {
+        let event: String
+        let action: String
+        let value: String?
+    }
+
+    public static func resolvedDefaultSocketPath() -> String {
+        if let env = ProcessInfo.processInfo.environment["BAROS_SOCK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return env
+        }
+        return defaultSocketPath
+    }
+
+    public init(socketPath: String = BarIPCServer.resolvedDefaultSocketPath()) {
+        let trimmed = socketPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.socketPath = trimmed.isEmpty ? Self.defaultSocketPath : trimmed
         self.queue.setSpecific(key: queueKey, value: 1)
     }
 
@@ -73,6 +115,23 @@ public final class BarIPCServer: @unchecked Sendable {
     public func stop() {
         runOnQueueSync {
             stopLocked()
+        }
+    }
+
+    /// Non-blockingly broadcasts a Touch Bar reverse Handy action (`{"event":"handy_action","action":"...","value":"..."}\n`)
+    /// to all connected clients subscribed to `"handy"`, `"handy_action"`, `"all"`, or `"*"`.
+    public func broadcastHandyAction(action: String, value: String? = nil) {
+        let trimmedAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAction.isEmpty else { return }
+
+        let payload = HandyActionEvent(event: "handy_action", action: trimmedAction, value: value)
+        guard var encoded = try? JSONEncoder().encode(payload) else { return }
+        encoded.append(0x0A)
+        let framed = encoded
+        let categories: Set<String> = ["handy", "handy_action", "all", "*"]
+
+        queue.async { [weak self] in
+            self?.broadcastLocked(framed, matching: categories)
         }
     }
 
@@ -155,7 +214,9 @@ public final class BarIPCServer: @unchecked Sendable {
 
     private func stopLocked() {
         cancelHandyTimeoutLocked()
+        cancelHandyPostClearLocked()
         cancelProgressClearLocked()
+        cancelNotifyExpireLocked()
         lastHandyMode = .hidden
 
         if let source = acceptSource {
@@ -330,8 +391,10 @@ public final class BarIPCServer: @unchecked Sendable {
         connections.removeValue(forKey: conn.id)
     }
 
-    private func writeResponse(_ data: Data, to conn: ClientConnection) {
-        guard !conn.fdClosed else { return }
+    @discardableResult
+    private func writeResponse(_ data: Data, to conn: ClientConnection) -> Bool {
+        guard !conn.fdClosed else { return false }
+        var alive = true
         data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             var sent = 0
@@ -347,11 +410,33 @@ public final class BarIPCServer: @unchecked Sendable {
                         retries += 1
                         continue
                     }
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        // Non-blocking socket buffer is full; never stall the IPC queue.
+                        break
+                    }
+                    alive = false
                     break
                 } else {
+                    alive = false
                     break
                 }
             }
+        }
+        return alive
+    }
+
+    private func broadcastLocked(_ data: Data, matching categories: Set<String>) {
+        var deadConnections: [ClientConnection] = []
+        for conn in connections.values {
+            guard !conn.fdClosed, !conn.eofReached else { continue }
+            guard !conn.subscribedEvents.isDisjoint(with: categories) else { continue }
+            if !writeResponse(data, to: conn) {
+                deadConnections.append(conn)
+            }
+        }
+        for conn in deadConnections {
+            conn.pendingResponses = 0
+            beginClose(conn)
         }
     }
 
@@ -368,8 +453,22 @@ public final class BarIPCServer: @unchecked Sendable {
             switch msgType {
             case "ping":
                 handlePing(from: conn)
+            case "doctor":
+                handleDoctor(from: conn)
+            case "subscribe":
+                handleSubscribe(dict, from: conn)
             case "handy":
-                handleHandy(dict)
+                handleHandy(dict, from: conn)
+            case "agent":
+                handleAgent(dict)
+            case "instrument", "instruments":
+                handleInstrument(dict, defaultKind: nil)
+            case "piano":
+                handleInstrument(dict, defaultKind: .piano)
+            case "fx":
+                handleFX(dict)
+            case "config":
+                handleConfig(dict)
             case "notify":
                 handleNotify(dict)
             case "media":
@@ -411,23 +510,151 @@ public final class BarIPCServer: @unchecked Sendable {
                 animating: animating
             )
             var encoded = (try? JSONEncoder().encode(payload))
-                ?? Data("{\"ok\":true,\"version\":\"0.1.0\",\"layer\":\"base\",\"animating\":false}".utf8)
+                ?? Data("{\"ok\":true,\"version\":\"\(Self.protocolVersion)\",\"layer\":\"base\",\"animating\":false}".utf8)
             encoded.append(0x0A)
             let responseData = encoded
 
             guard let self else { return }
             self.queue.async {
                 guard let activeConn = self.connections[clientId] else { return }
-                self.writeResponse(responseData, to: activeConn)
+                _ = self.writeResponse(responseData, to: activeConn)
                 activeConn.pendingResponses = max(0, activeConn.pendingResponses - 1)
                 self.finishCloseIfReady(activeConn)
             }
         }
     }
 
-    private func handleHandy(_ dict: [String: Any]) {
+    private func handleDoctor(from conn: ClientConnection) {
+        let clientId = conn.id
+        let connectedClients = connections.count
+        let path = socketPath
+        conn.pendingResponses += 1
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let store = BarStateStore.shared
+            let snapshot = store.state
+            let layer = snapshot.activeLayer.rawValue
+            let animating = store.needsContinuousAnimation()
+
+            var merged: [String: Any] = self.onDoctorRequest?() ?? [:]
+            if merged["ok"] == nil {
+                merged["ok"] = true
+            }
+            merged["version"] = Self.protocolVersion
+            merged["socketPath"] = path
+            merged["layer"] = layer
+            merged["animating"] = animating
+            merged["connectedClients"] = connectedClients
+            if merged["theme"] == nil {
+                merged["theme"] = snapshot.theme.rawValue
+            }
+            if merged["handyStyle"] == nil {
+                merged["handyStyle"] = snapshot.handy.displayStyle.rawValue
+            }
+            if merged["microFXMode"] == nil {
+                merged["microFXMode"] = snapshot.microFXMode.rawValue
+            }
+            if merged["instrumentActive"] == nil {
+                merged["instrumentActive"] = snapshot.instrument.isActive
+            }
+            if merged["instrumentKind"] == nil {
+                merged["instrumentKind"] = snapshot.instrument.kind.rawValue
+            }
+            if merged["pianoPatch"] == nil {
+                merged["pianoPatch"] = snapshot.instrument.pianoPatch.rawValue
+            }
+            if merged["drumKit"] == nil {
+                merged["drumKit"] = snapshot.instrument.drumKit.rawValue
+            }
+            if merged["guitarTone"] == nil {
+                merged["guitarTone"] = snapshot.instrument.guitarTone.rawValue
+            }
+            if merged["thereminTone"] == nil {
+                merged["thereminTone"] = snapshot.instrument.thereminTone.rawValue
+            }
+            if merged["showInstrumentButton"] == nil {
+                merged["showInstrumentButton"] = snapshot.showInstrumentButton
+            }
+            if merged["jamSyncEnabled"] == nil {
+                merged["jamSyncEnabled"] = snapshot.instrument.jam.syncEnabled
+            }
+            if merged["jamAudioTapActive"] == nil {
+                merged["jamAudioTapActive"] = snapshot.instrument.jam.audioTapActive
+            }
+            if merged["jamBPM"] == nil {
+                merged["jamBPM"] = (snapshot.instrument.jam.bpm * 10.0).rounded() / 10.0
+            }
+            if merged["jamKey"] == nil {
+                merged["jamKey"] = snapshot.instrument.jam.keyDisplayName
+            }
+            if merged["jamAutoTuneEnabled"] == nil {
+                merged["jamAutoTuneEnabled"] = snapshot.instrument.jam.autoTuneEnabled
+            }
+            if merged["configPath"] == nil {
+                merged["configPath"] = BarConfigStore.configFileURL.path
+            }
+
+            let sanitized = Self.sanitizeJSONDictionary(merged)
+            var encoded: Data
+            if JSONSerialization.isValidJSONObject(sanitized),
+               let jsonData = try? JSONSerialization.data(withJSONObject: sanitized, options: [.sortedKeys]) {
+                encoded = jsonData
+            } else {
+                let fallback = "{\"ok\":true,\"version\":\"\(Self.protocolVersion)\",\"layer\":\"\(layer)\",\"animating\":\(animating),\"connectedClients\":\(connectedClients)}"
+                encoded = Data(fallback.utf8)
+            }
+            encoded.append(0x0A)
+            let responseData = encoded
+
+            self.queue.async {
+                guard let activeConn = self.connections[clientId] else { return }
+                _ = self.writeResponse(responseData, to: activeConn)
+                activeConn.pendingResponses = max(0, activeConn.pendingResponses - 1)
+                self.finishCloseIfReady(activeConn)
+            }
+        }
+    }
+
+    private func handleSubscribe(_ dict: [String: Any], from conn: ClientConnection) {
+        if let rawEvents = dict["events"] as? [Any] {
+            if rawEvents.isEmpty {
+                conn.subscribedEvents.removeAll()
+            } else {
+                for item in rawEvents {
+                    if let name = jsonString(item)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !name.isEmpty {
+                        conn.subscribedEvents.insert(name)
+                    }
+                }
+            }
+        } else if let rawSingle = jsonString(dict["events"]) ?? jsonString(dict["event"]) {
+            let parts = rawSingle
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+            for name in parts {
+                conn.subscribedEvents.insert(name)
+            }
+        } else {
+            conn.subscribedEvents.insert("all")
+        }
+
+        if jsonBool(dict["ack"]) == true {
+            let ack = SubscribeAckResponse(ok: true, subscribed: conn.subscribedEvents.sorted())
+            if var data = try? JSONEncoder().encode(ack) {
+                data.append(0x0A)
+                _ = writeResponse(data, to: conn)
+            }
+        }
+    }
+
+    private func handleHandy(_ dict: [String: Any], from conn: ClientConnection) {
+        // Auto-subscribe any Handy producer connection to receive reverse handy_action events.
+        conn.subscribedEvents.insert("handy")
+
         let parsedMode: HandyMode?
-        if let stateStr = jsonString(dict["state"])?.lowercased() {
+        if let stateStr = jsonString(dict["state"])?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             switch stateStr {
             case "recording":
                 parsedMode = .recording
@@ -453,7 +680,32 @@ public final class BarIPCServer: @unchecked Sendable {
         }
 
         let parsedLevels = parseHandyLevels(dict["levels"])
-        guard parsedMode != nil || parsedLevels != nil else { return }
+        let parsedStyle = parseHandyDisplayStyle(
+            jsonString(dict["style"]) ?? jsonString(dict["displayStyle"]) ?? jsonString(dict["display_style"])
+        )
+        let parsedPresetRaw = (
+            jsonString(dict["preset"]) ?? jsonString(dict["activePreset"]) ?? jsonString(dict["active_preset"])
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedPreset = (parsedPresetRaw?.isEmpty == false) ? parsedPresetRaw : nil
+
+        let parsedPresets = parseStringArray(
+            dict["presets"] ?? dict["availablePresets"] ?? dict["available_presets"]
+        )
+        let parsedPartial = jsonString(dict["partial"]) ?? jsonString(dict["partialText"]) ?? jsonString(dict["partial_text"])
+        let parsedStartedAt = jsonDouble(dict["started_at"]) ?? jsonDouble(dict["startedAt"])
+        let parsedPostPreview = (
+            jsonString(dict["post_preview"]) ?? jsonString(dict["postPreview"])
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hasAnyUpdate = parsedMode != nil
+            || parsedLevels != nil
+            || parsedStyle != nil
+            || parsedPreset != nil
+            || parsedPresets != nil
+            || parsedPartial != nil
+            || parsedStartedAt != nil
+            || parsedPostPreview != nil
+        guard hasAnyUpdate else { return }
 
         let effectiveMode = parsedMode ?? lastHandyMode
         lastHandyMode = effectiveMode
@@ -464,22 +716,451 @@ public final class BarIPCServer: @unchecked Sendable {
             cancelHandyTimeoutLocked()
         }
 
+        let now = Date().timeIntervalSince1970
+        let shouldSetPostAction = (parsedPostPreview?.isEmpty == false)
+            && (parsedMode == nil || parsedMode == .hidden)
+
+        if shouldSetPostAction {
+            scheduleHandyPostClearLocked(expectedTimestamp: now)
+        } else if parsedMode != nil || parsedPostPreview != nil {
+            cancelHandyPostClearLocked()
+        }
+
         let modeToApply = parsedMode
         let levelsToApply = parsedLevels
+        let styleToApply = parsedStyle
+        let presetToApply = parsedPreset
+        let presetsToApply = parsedPresets
+        let partialToApply = parsedPartial
+        let startedAtToApply = parsedStartedAt
+        let postPreviewToApply = parsedPostPreview
+
         DispatchQueue.main.async {
             BarStateStore.shared.update { state in
+                let previousMode = state.handy.mode
+
+                if let style = styleToApply {
+                    state.handy.displayStyle = style
+                }
+                if let presets = presetsToApply {
+                    state.handy.availablePresets = presets
+                }
+                if let preset = presetToApply {
+                    state.handy.activePreset = preset
+                }
+
                 if let mode = modeToApply {
                     state.handy.mode = mode
-                    if mode == .hidden {
+                    switch mode {
+                    case .recording:
+                        state.handy.postAction = nil
+                        if let explicitStartedAt = startedAtToApply, explicitStartedAt > 0 {
+                            state.handy.startedAt = explicitStartedAt
+                        } else if previousMode != .recording || state.handy.startedAt <= 0 {
+                            state.handy.startedAt = now
+                        }
+                        if partialToApply == nil && previousMode != .recording {
+                            state.handy.partialText = ""
+                        }
+                    case .transcribing, .processing:
+                        state.handy.postAction = nil
+                        if let explicitStartedAt = startedAtToApply, explicitStartedAt > 0 {
+                            state.handy.startedAt = explicitStartedAt
+                        }
+                    case .hidden:
                         state.handy.levels = Array(repeating: 0, count: 16)
+                        state.handy.startedAt = 0
+                        state.handy.partialText = ""
+                        if let preview = postPreviewToApply, !preview.isEmpty {
+                            state.handy.postAction = HandyPostAction(preview: preview, timestamp: now)
+                        } else {
+                            state.handy.postAction = nil
+                        }
+                    }
+                } else {
+                    if let explicitStartedAt = startedAtToApply, explicitStartedAt >= 0 {
+                        state.handy.startedAt = explicitStartedAt
+                    }
+                    if let preview = postPreviewToApply {
+                        if preview.isEmpty {
+                            state.handy.postAction = nil
+                        } else {
+                            state.handy.postAction = HandyPostAction(preview: preview, timestamp: now)
+                        }
                     }
                 }
-                if let levels = levelsToApply {
-                    if state.handy.mode != .hidden {
-                        state.handy.levels = levels
+
+                if let partial = partialToApply, state.handy.mode != .hidden {
+                    state.handy.partialText = partial
+                }
+
+                if let levels = levelsToApply, state.handy.mode != .hidden {
+                    state.handy.levels = levels
+                }
+            }
+        }
+    }
+
+    private func handleAgent(_ dict: [String: Any]) {
+        let rawState = (jsonString(dict["state"]) ?? "thinking")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        if rawState == "idle" || rawState == "clear" || rawState == "off" || rawState == "none" {
+            DispatchQueue.main.async {
+                BarStateStore.shared.update { state in
+                    state.agent = nil
+                }
+            }
+            return
+        }
+
+        let activityState: AgentActivityState
+        switch rawState {
+        case "thinking", "planning", "running", "working":
+            activityState = .thinking
+        case "coding", "editing", "building", "writing":
+            activityState = .coding
+        case "waiting", "approval", "input", "paused":
+            activityState = .waiting
+        case "done", "completed", "complete", "success":
+            activityState = .done
+        case "error", "failed", "fail":
+            activityState = .error
+        default:
+            return
+        }
+
+        let defaultColor: String
+        switch activityState {
+        case .thinking, .coding:
+            defaultColor = "#38BDF8"
+        case .waiting:
+            defaultColor = "#F59E0B"
+        case .done:
+            defaultColor = "#22C55E"
+        case .error:
+            defaultColor = "#EF4444"
+        case .idle:
+            defaultColor = "#38BDF8"
+        }
+
+        let rawSource = (jsonString(dict["source"]) ?? "agent")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = rawSource.isEmpty ? "agent" : rawSource
+
+        let rawName = (jsonString(dict["name"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = rawName.isEmpty ? defaultAgentName(for: source) : rawName
+        let detail = (jsonString(dict["detail"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeCount = max(1, jsonInt(dict["count"]) ?? jsonInt(dict["activeCount"]) ?? 1)
+        let progress = jsonDouble(dict["progress"]).map { min(1.0, max(0.0, $0)) }
+        let accentHex = normalizeHexColor(
+            jsonString(dict["color"]) ?? jsonString(dict["accentHex"]),
+            fallback: defaultColor
+        )
+        let timestamp = Date().timeIntervalSince1970
+
+        let snapshot = AgentStatusSnapshot(
+            source: source,
+            name: name,
+            state: activityState,
+            detail: detail,
+            activeCount: activeCount,
+            progress: progress,
+            accentHex: accentHex,
+            timestamp: timestamp
+        )
+
+        DispatchQueue.main.async {
+            BarStateStore.shared.update { state in
+                state.agent = snapshot
+            }
+        }
+    }
+
+    private func handleInstrument(_ dict: [String: Any], defaultKind: InstrumentKind?) {
+        let explicitKind = parseInstrumentKind(
+            jsonString(dict["kind"]) ?? jsonString(dict["instrument"])
+        )
+        var resolvedKind = explicitKind ?? defaultKind
+
+        let normalizedAction: String
+        if let raw = (jsonString(dict["action"]) ?? jsonString(dict["state"]))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() {
+            switch raw {
+            case "on", "open", "show", "start", "enable", "true", "1":
+                normalizedAction = "on"
+            case "off", "close", "hide", "stop", "exit", "disable", "false", "0":
+                normalizedAction = "off"
+            case "toggle":
+                normalizedAction = "toggle"
+            case "select", "switch":
+                normalizedAction = "select"
+            default:
+                if let actionAsKind = parseInstrumentKind(raw) {
+                    normalizedAction = "on"
+                    resolvedKind = actionAsKind
+                } else {
+                    return
+                }
+            }
+        } else if let enabled = jsonBool(dict["enabled"]) ?? jsonBool(dict["active"]) {
+            normalizedAction = enabled ? "on" : "off"
+        } else if explicitKind != nil {
+            normalizedAction = "on"
+        } else {
+            return
+        }
+
+        let targetKind = resolvedKind
+        DispatchQueue.main.async { [weak self] in
+            if let handler = self?.onInstrumentRequest {
+                handler(normalizedAction, targetKind)
+            } else {
+                BarStateStore.shared.update { state in
+                    switch normalizedAction {
+                    case "on", "select":
+                        if let kind = targetKind {
+                            state.instrument.kind = kind
+                        }
+                        state.instrument.isActive = true
+                    case "off":
+                        state.instrument.isActive = false
+                        state.instrument.activeNotes.removeAll()
+                        state.instrument.activeDrumPads.removeAll()
+                        state.instrument.activeGuitarFrets.removeAll()
+                        state.instrument.activeDJPads.removeAll()
+                        state.instrument.thereminPoints.removeAll()
+                    default:
+                        if let kind = targetKind {
+                            if state.instrument.isActive && state.instrument.kind == kind {
+                                state.instrument.isActive = false
+                                state.instrument.activeNotes.removeAll()
+                                state.instrument.activeDrumPads.removeAll()
+                                state.instrument.activeGuitarFrets.removeAll()
+                                state.instrument.activeDJPads.removeAll()
+                                state.instrument.thereminPoints.removeAll()
+                            } else {
+                                state.instrument.kind = kind
+                                state.instrument.isActive = true
+                            }
+                        } else {
+                            state.instrument.isActive.toggle()
+                            if !state.instrument.isActive {
+                                state.instrument.activeNotes.removeAll()
+                                state.instrument.activeDrumPads.removeAll()
+                                state.instrument.activeGuitarFrets.removeAll()
+                                state.instrument.activeDJPads.removeAll()
+                                state.instrument.thereminPoints.removeAll()
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private func handleFX(_ dict: [String: Any]) {
+        guard let rawKind = jsonString(dict["kind"]) ?? jsonString(dict["fx"]) ?? jsonString(dict["name"]),
+              let spec = parseMicroFXKind(rawKind) else {
+            return
+        }
+
+        let kind = spec.kind
+        let x = Float(min(1.0, max(0.0, jsonDouble(dict["x"]) ?? Double(spec.defaultX))))
+        let width = Float(min(0.6, max(0.015, jsonDouble(dict["width"]) ?? Double(spec.defaultWidth))))
+        let rawColor = jsonString(dict["color"]) ?? jsonString(dict["accentHex"])
+        let resolvedColor: String?
+        if let rawColor, let validHex = parseOptionalHexColor(rawColor) {
+            resolvedColor = validHex
+        } else {
+            resolvedColor = spec.defaultColor
+        }
+        let duration = jsonDouble(dict["duration"]).map { max(0.12, min(1.0, $0)) }
+
+        DispatchQueue.main.async {
+            BarStateStore.shared.emitFX(
+                kind,
+                x: x,
+                width: width,
+                accentHex: resolvedColor,
+                duration: duration
+            )
+        }
+    }
+
+    private func handleConfig(_ dict: [String: Any]) {
+        let shouldReload = jsonBool(dict["reload"]) ?? false
+        let parsedTheme = parseTheme(jsonString(dict["theme"]))
+        let parsedHandyStyle = parseHandyDisplayStyle(
+            jsonString(dict["handyStyle"]) ?? jsonString(dict["handy_style"]) ?? jsonString(dict["handyDisplayStyle"])
+        )
+        let parsedMicroFXMode = parseMicroFXMode(
+            jsonString(dict["microFXMode"]) ?? jsonString(dict["micro_fx_mode"]) ?? jsonString(dict["fxMode"]) ?? jsonString(dict["fx_mode"])
+        )
+        let parsedSelectedInstrument = parseInstrumentKind(
+            jsonString(dict["selectedInstrument"]) ?? jsonString(dict["selected_instrument"]) ?? jsonString(dict["instrument"])
+        )
+        let parsedPianoPatch = parsePianoPatch(
+            jsonString(dict["pianoPatch"]) ?? jsonString(dict["piano_patch"])
+        )
+        let parsedDrumKit = parseDrumKit(
+            jsonString(dict["drumKit"]) ?? jsonString(dict["drum_kit"])
+        )
+        let parsedGuitarTone = parseGuitarTone(
+            jsonString(dict["guitarTone"]) ?? jsonString(dict["guitar_tone"])
+        )
+        let parsedThereminTone = parseThereminTone(
+            jsonString(dict["thereminTone"]) ?? jsonString(dict["theremin_tone"])
+        )
+        let parsedShowInstrumentButton = jsonBool(dict["showInstrumentButton"])
+            ?? jsonBool(dict["show_instrument_button"])
+            ?? jsonBool(dict["showPianoButton"])
+            ?? jsonBool(dict["show_piano_button"])
+        let parsedJamSyncEnabled = jsonBool(dict["jamSyncEnabled"])
+            ?? jsonBool(dict["jam_sync_enabled"])
+        let parsedJamAutoTuneEnabled = jsonBool(dict["jamAutoTuneEnabled"])
+            ?? jsonBool(dict["jam_auto_tune_enabled"])
+            ?? jsonBool(dict["jam_autotune_enabled"])
+        let parsedJamBeatQuantizeEnabled = jsonBool(dict["jamBeatQuantizeEnabled"])
+            ?? jsonBool(dict["jam_beat_quantize_enabled"])
+        let parsedJamManualBPM = jsonDouble(dict["jamManualBPM"])
+            ?? jsonDouble(dict["jam_manual_bpm"])
+        let parsedJamManualRoot = jsonInt(dict["jamManualRoot"])
+            ?? jsonInt(dict["jam_manual_root"])
+        let parsedJamManualIsMinor = jsonBool(dict["jamManualIsMinor"])
+            ?? jsonBool(dict["jam_manual_is_minor"])
+        let parsedUseFahrenheit = jsonBool(dict["useFahrenheit"]) ?? jsonBool(dict["use_fahrenheit"])
+        let parsedUse24HourClock = jsonBool(dict["use24HourClock"]) ?? jsonBool(dict["use_24h_clock"])
+        let parsedEnableTouchRipple = jsonBool(dict["enableTouchRipple"]) ?? jsonBool(dict["enable_touch_ripple"])
+        let parsedEnableChargingWave = jsonBool(dict["enableChargingWave"]) ?? jsonBool(dict["enable_charging_wave"])
+        let parsedEnableLayoutFlash = jsonBool(dict["enableLayoutFlash"]) ?? jsonBool(dict["enable_layout_flash"])
+        let parsedEnableAppGlint = jsonBool(dict["enableAppGlint"]) ?? jsonBool(dict["enable_app_glint"])
+        let parsedEnableAudioWave = jsonBool(dict["enableAudioWave"]) ?? jsonBool(dict["enable_audio_wave"])
+        let parsedEnableMicGuard = jsonBool(dict["enableMicGuard"]) ?? jsonBool(dict["enable_mic_guard"])
+        let parsedClipboardHistory = jsonBool(dict["clipboardHistoryEnabled"]) ?? jsonBool(dict["clipboard_history_enabled"])
+        let parsedVirtualEscMode = jsonString(dict["virtualEscMode"]) ?? jsonString(dict["virtual_esc_mode"])
+        let parsedHardwareMod = jsonString(dict["hardwareLayerModifier"]) ?? jsonString(dict["hardware_layer_modifier"])
+
+        let hasDirectUpdates = parsedTheme != nil
+            || parsedHandyStyle != nil
+            || parsedMicroFXMode != nil
+            || parsedSelectedInstrument != nil
+            || parsedPianoPatch != nil
+            || parsedDrumKit != nil
+            || parsedGuitarTone != nil
+            || parsedThereminTone != nil
+            || parsedShowInstrumentButton != nil
+            || parsedJamSyncEnabled != nil
+            || parsedJamAutoTuneEnabled != nil
+            || parsedJamBeatQuantizeEnabled != nil
+            || parsedJamManualBPM != nil
+            || parsedJamManualRoot != nil
+            || parsedJamManualIsMinor != nil
+            || parsedUseFahrenheit != nil
+            || parsedUse24HourClock != nil
+            || parsedEnableTouchRipple != nil
+            || parsedEnableChargingWave != nil
+            || parsedEnableLayoutFlash != nil
+            || parsedEnableAppGlint != nil
+            || parsedEnableAudioWave != nil
+            || parsedEnableMicGuard != nil
+            || parsedClipboardHistory != nil
+            || parsedVirtualEscMode != nil
+            || parsedHardwareMod != nil
+
+        guard shouldReload || hasDirectUpdates else { return }
+
+        DispatchQueue.main.async { [weak self] in
+            if shouldReload {
+                BarConfigStore.shared.reload()
+            }
+            if hasDirectUpdates {
+                BarConfigStore.shared.update { cfg in
+                    if let theme = parsedTheme {
+                        cfg.theme = theme
+                    }
+                    if let style = parsedHandyStyle {
+                        cfg.handyDisplayStyle = style
+                    }
+                    if let fxMode = parsedMicroFXMode {
+                        cfg.microFXMode = fxMode
+                    }
+                    if let inst = parsedSelectedInstrument {
+                        cfg.selectedInstrument = inst
+                    }
+                    if let patch = parsedPianoPatch {
+                        cfg.pianoPatch = patch
+                    }
+                    if let kit = parsedDrumKit {
+                        cfg.drumKit = kit
+                    }
+                    if let guitar = parsedGuitarTone {
+                        cfg.guitarTone = guitar
+                    }
+                    if let theremin = parsedThereminTone {
+                        cfg.thereminTone = theremin
+                    }
+                    if let showInst = parsedShowInstrumentButton {
+                        cfg.showInstrumentButton = showInst
+                    }
+                    if let jamSync = parsedJamSyncEnabled {
+                        cfg.jamSyncEnabled = jamSync
+                    }
+                    if let jamAutoTune = parsedJamAutoTuneEnabled {
+                        cfg.jamAutoTuneEnabled = jamAutoTune
+                    }
+                    if let jamBeatQuantize = parsedJamBeatQuantizeEnabled {
+                        cfg.jamBeatQuantizeEnabled = jamBeatQuantize
+                    }
+                    if let bpm = parsedJamManualBPM {
+                        cfg.jamManualBPM = max(65.0, min(180.0, bpm))
+                    }
+                    if let root = parsedJamManualRoot {
+                        cfg.jamManualRoot = ((root % 12) + 12) % 12
+                    }
+                    if let isMinor = parsedJamManualIsMinor {
+                        cfg.jamManualIsMinor = isMinor
+                    }
+                    if let useF = parsedUseFahrenheit {
+                        cfg.useFahrenheit = useF
+                    }
+                    if let use24 = parsedUse24HourClock {
+                        cfg.use24HourClock = use24
+                    }
+                    if let ripple = parsedEnableTouchRipple {
+                        cfg.enableTouchRipple = ripple
+                    }
+                    if let chargingWave = parsedEnableChargingWave {
+                        cfg.enableChargingWave = chargingWave
+                    }
+                    if let layoutFlash = parsedEnableLayoutFlash {
+                        cfg.enableLayoutFlash = layoutFlash
+                    }
+                    if let appGlint = parsedEnableAppGlint {
+                        cfg.enableAppGlint = appGlint
+                    }
+                    if let audioWave = parsedEnableAudioWave {
+                        cfg.enableAudioWave = audioWave
+                    }
+                    if let micGuard = parsedEnableMicGuard {
+                        cfg.enableMicGuard = micGuard
+                    }
+                    if let clipHist = parsedClipboardHistory {
+                        cfg.clipboardHistoryEnabled = clipHist
+                    }
+                    if let esc = parsedVirtualEscMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       esc == "auto" || esc == "always" || esc == "never" {
+                        cfg.virtualEscMode = esc
+                    }
+                    if let mod = parsedHardwareMod?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       mod == "control" || mod == "fn" {
+                        cfg.hardwareLayerModifier = mod
+                    }
+                }
+            }
+            self?.onConfigReload?()
         }
     }
 
@@ -491,6 +1172,8 @@ public final class BarIPCServer: @unchecked Sendable {
         let defaultColor = (app == "telegram") ? "#2AABEE" : "#38BDF8"
         let color = normalizeHexColor(jsonString(dict["color"]) ?? jsonString(dict["accentHex"]), fallback: defaultColor)
         let timestamp = Date().timeIntervalSince1970
+
+        cancelNotifyExpireLocked()
 
         if unread == 0 && rawTitle.isEmpty {
             DispatchQueue.main.async {
@@ -518,6 +1201,10 @@ public final class BarIPCServer: @unchecked Sendable {
             timestamp: timestamp
         )
 
+        if unread == 0 {
+            scheduleNotifyExpireLocked(expectedTimestamp: timestamp)
+        }
+
         DispatchQueue.main.async {
             BarStateStore.shared.update { state in
                 state.notification = notification
@@ -536,6 +1223,8 @@ public final class BarIPCServer: @unchecked Sendable {
         case "unread", "unread_summary":
             let unread = max(0, jsonInt(dict["unread"]) ?? jsonInt(dict["total_unread"]) ?? jsonInt(dict["count"]) ?? 0)
             let rawTitle = (jsonString(dict["title"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            cancelNotifyExpireLocked()
 
             if unread == 0 && rawTitle.isEmpty {
                 DispatchQueue.main.async {
@@ -564,6 +1253,11 @@ public final class BarIPCServer: @unchecked Sendable {
                 accentHex: color,
                 timestamp: timestamp
             )
+
+            if unread == 0 {
+                scheduleNotifyExpireLocked(expectedTimestamp: timestamp)
+            }
+
             DispatchQueue.main.async {
                 BarStateStore.shared.update { state in
                     state.notification = notification
@@ -571,6 +1265,7 @@ public final class BarIPCServer: @unchecked Sendable {
             }
 
         case "new_message":
+            cancelNotifyExpireLocked()
             let sender = (jsonString(dict["sender"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let chatTitle = (jsonString(dict["chat_title"]) ?? jsonString(dict["title"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let preview = (jsonString(dict["preview"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -713,6 +1408,7 @@ public final class BarIPCServer: @unchecked Sendable {
 
         switch target {
         case "notify", "notification":
+            cancelNotifyExpireLocked()
             DispatchQueue.main.async {
                 BarStateStore.shared.update { state in
                     state.notification = nil
@@ -727,10 +1423,15 @@ public final class BarIPCServer: @unchecked Sendable {
             }
         case "handy":
             cancelHandyTimeoutLocked()
+            cancelHandyPostClearLocked()
             lastHandyMode = .hidden
             DispatchQueue.main.async {
                 BarStateStore.shared.update { state in
-                    state.handy = HandyVisualState()
+                    state.handy.mode = .hidden
+                    state.handy.levels = Array(repeating: 0, count: 16)
+                    state.handy.startedAt = 0
+                    state.handy.partialText = ""
+                    state.handy.postAction = nil
                 }
             }
         case "media":
@@ -745,16 +1446,64 @@ public final class BarIPCServer: @unchecked Sendable {
                     state.demoAuroraActive = false
                 }
             }
+        case "agent":
+            DispatchQueue.main.async {
+                BarStateStore.shared.update { state in
+                    state.agent = nil
+                }
+            }
+        case "instrument", "instruments", "piano":
+            DispatchQueue.main.async { [weak self] in
+                if let handler = self?.onInstrumentRequest {
+                    handler("off", nil)
+                } else {
+                    BarStateStore.shared.update { state in
+                        state.instrument.isActive = false
+                        state.instrument.activeNotes.removeAll()
+                        state.instrument.activeDrumPads.removeAll()
+                        state.instrument.activeGuitarFrets.removeAll()
+                        state.instrument.activeDJPads.removeAll()
+                        state.instrument.thereminPoints.removeAll()
+                    }
+                }
+            }
+        case "fx":
+            DispatchQueue.main.async {
+                BarStateStore.shared.update { state in
+                    state.fxPulses.removeAll()
+                }
+            }
         case "all":
             cancelHandyTimeoutLocked()
+            cancelHandyPostClearLocked()
             cancelProgressClearLocked()
+            cancelNotifyExpireLocked()
             lastHandyMode = .hidden
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                let instHandler = self?.onInstrumentRequest
+                if BarStateStore.shared.state.instrument.isActive, let instHandler {
+                    instHandler("off", nil)
+                }
+                let clearInstrumentFallback = (instHandler == nil)
                 BarStateStore.shared.update { state in
                     state.notification = nil
                     state.progress = nil
-                    state.handy = HandyVisualState()
+                    state.handy.mode = .hidden
+                    state.handy.levels = Array(repeating: 0, count: 16)
+                    state.handy.startedAt = 0
+                    state.handy.partialText = ""
+                    state.handy.postAction = nil
                     state.demoAuroraActive = false
+                    state.agent = nil
+                    state.fxPulses.removeAll()
+                    if clearInstrumentFallback {
+                        state.instrument.isActive = false
+                        state.instrument.activeNotes.removeAll()
+                        state.instrument.activeDrumPads.removeAll()
+                        state.instrument.activeGuitarFrets.removeAll()
+                        state.instrument.activeDJPads.removeAll()
+                        state.instrument.thereminPoints.removeAll()
+                    }
                 }
             }
         default:
@@ -762,7 +1511,7 @@ public final class BarIPCServer: @unchecked Sendable {
         }
     }
 
-    // MARK: - Failsafe & Completion Timers (Serial Queue Only)
+    // MARK: - Failsafe & Expiration Timers (Serial Queue Only)
 
     private func scheduleHandyRecordingTimeoutLocked() {
         handyTimeoutWorkItem?.cancel()
@@ -778,7 +1527,10 @@ public final class BarIPCServer: @unchecked Sendable {
             DispatchQueue.main.async {
                 BarStateStore.shared.update { state in
                     if state.handy.mode == .recording {
-                        state.handy = HandyVisualState()
+                        state.handy.mode = .hidden
+                        state.handy.levels = Array(repeating: 0, count: 16)
+                        state.handy.startedAt = 0
+                        state.handy.partialText = ""
                     }
                 }
             }
@@ -791,6 +1543,33 @@ public final class BarIPCServer: @unchecked Sendable {
         handyTimeoutGeneration &+= 1
         handyTimeoutWorkItem?.cancel()
         handyTimeoutWorkItem = nil
+    }
+
+    private func scheduleHandyPostClearLocked(expectedTimestamp: TimeInterval) {
+        handyPostClearWorkItem?.cancel()
+        handyPostClearGeneration &+= 1
+        let expectedGen = handyPostClearGeneration
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.handyPostClearGeneration == expectedGen else { return }
+            self.handyPostClearWorkItem = nil
+
+            DispatchQueue.main.async {
+                BarStateStore.shared.update { state in
+                    if let post = state.handy.postAction, post.timestamp == expectedTimestamp {
+                        state.handy.postAction = nil
+                    }
+                }
+            }
+        }
+        handyPostClearWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + BarStateStore.handyPostActionDuration, execute: workItem)
+    }
+
+    private func cancelHandyPostClearLocked() {
+        handyPostClearGeneration &+= 1
+        handyPostClearWorkItem?.cancel()
+        handyPostClearWorkItem = nil
     }
 
     private func scheduleProgressClearLocked() {
@@ -816,6 +1595,35 @@ public final class BarIPCServer: @unchecked Sendable {
         progressClearGeneration &+= 1
         progressClearWorkItem?.cancel()
         progressClearWorkItem = nil
+    }
+
+    private func scheduleNotifyExpireLocked(expectedTimestamp: TimeInterval) {
+        notifyExpireWorkItem?.cancel()
+        notifyExpireGeneration &+= 1
+        let expectedGen = notifyExpireGeneration
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.notifyExpireGeneration == expectedGen else { return }
+            self.notifyExpireWorkItem = nil
+
+            DispatchQueue.main.async {
+                BarStateStore.shared.update { state in
+                    if let notif = state.notification,
+                       notif.unread == 0,
+                       notif.timestamp == expectedTimestamp {
+                        state.notification = nil
+                    }
+                }
+            }
+        }
+        notifyExpireWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + Self.notifyZeroUnreadExpireSeconds, execute: workItem)
+    }
+
+    private func cancelNotifyExpireLocked() {
+        notifyExpireGeneration &+= 1
+        notifyExpireWorkItem?.cancel()
+        notifyExpireWorkItem = nil
     }
 
     // MARK: - JSON & Normalization Helpers
@@ -846,6 +1654,18 @@ public final class BarIPCServer: @unchecked Sendable {
         return dbl
     }
 
+    private func parseStringArray(_ value: Any?) -> [String]? {
+        guard let raw = value as? [Any] else { return nil }
+        let parsed = raw.compactMap { item -> String? in
+            guard let str = jsonString(item)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !str.isEmpty else {
+                return nil
+            }
+            return str
+        }
+        return parsed.isEmpty ? nil : parsed
+    }
+
     private func parseHandyLevels(_ value: Any?) -> [Float]? {
         guard let rawArray = value as? [Any] else { return nil }
         var out = Array(repeating: Float(0), count: 16)
@@ -856,6 +1676,248 @@ public final class BarIPCServer: @unchecked Sendable {
             }
         }
         return out
+    }
+
+    private func parseHandyDisplayStyle(_ raw: String?) -> HandyDisplayStyle? {
+        guard let raw else { return nil }
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch key {
+        case "split", "island", "dynamic":
+            return .split
+        case "edge", "ambient", "wave":
+            return .edge
+        case "full", "cinema", "aurora":
+            return .full
+        default:
+            return HandyDisplayStyle(rawValue: key)
+        }
+    }
+
+    private func parseTheme(_ raw: String?) -> BarTheme? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = BarTheme(rawValue: trimmed) {
+            return exact
+        }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "cybercyan", "cyan":
+            return .cyberCyan
+        case "puremono", "mono", "monochrome":
+            return .pureMono
+        case "ambercrt", "amber", "crt":
+            return .amberCRT
+        case "emeraldmatrix", "emerald", "matrix":
+            return .emeraldMatrix
+        case "sakuraneon", "sakura", "neon":
+            return .sakuraNeon
+        default:
+            return nil
+        }
+    }
+
+    private func parseMicroFXMode(_ raw: String?) -> MicroFXMode? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = MicroFXMode(rawValue: trimmed) {
+            return exact
+        }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "shortcutsandenter", "shortcuts", "smart", "enter":
+            return .shortcutsAndEnter
+        case "fullkeylight", "keylight", "keys", "full", "horizon":
+            return .fullKeylight
+        case "off", "none", "disabled":
+            return .off
+        default:
+            return nil
+        }
+    }
+
+    private func parseInstrumentKind(_ raw: String?) -> InstrumentKind? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = InstrumentKind(rawValue: trimmed) {
+            return exact
+        }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "piano", "keys", "keyboard":
+            return .piano
+        case "drums", "drum", "drumpads", "pads", "beats", "beat":
+            return .drums
+        case "guitar", "bass", "strings", "pluck":
+            return .guitar
+        case "theremin", "laser", "ribbon", "laserribbon":
+            return .theremin
+        case "dj", "djpads", "djpad", "djdeck", "deck", "fxpads", "performance":
+            return .dj
+        default:
+            return nil
+        }
+    }
+
+    private func parsePianoPatch(_ raw: String?) -> PianoPatch? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = PianoPatch(rawValue: trimmed) {
+            return exact
+        }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "electricpiano", "ep", "rhodes", "piano":
+            return .electricPiano
+        case "neonsynth", "synth", "syn", "neon":
+            return .neonSynth
+        case "chiptune", "8bit", "8b", "retro":
+            return .chiptune
+        default:
+            return nil
+        }
+    }
+
+    private func parseDrumKit(_ raw: String?) -> DrumKit? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = DrumKit(rawValue: trimmed) {
+            return exact
+        }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "kit808", "808", "tr808", "classic808", "classictr808":
+            return .kit808
+        case "kit909", "909", "tr909", "electro909":
+            return .kit909
+        default:
+            return nil
+        }
+    }
+
+    private func parseGuitarTone(_ raw: String?) -> GuitarTone? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = GuitarTone(rawValue: trimmed) {
+            return exact
+        }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "acoustic", "acu", "pluck", "acousticpluck", "guitar":
+            return .acoustic
+        case "bass", "funk", "electricbass", "funkelectricbass", "funkbass":
+            return .bass
+        default:
+            return nil
+        }
+    }
+
+    private func parseThereminTone(_ raw: String?) -> ThereminTone? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = ThereminTone(rawValue: trimmed) {
+            return exact
+        }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "pad", "space", "spacepad", "ambient", "ambientspacepad":
+            return .pad
+        case "lead", "scifi", "theremin", "thereminlead", "scifithereminlead":
+            return .lead
+        default:
+            return nil
+        }
+    }
+
+    private func parseMicroFXKind(_ raw: String) -> (kind: MicroFXKind, defaultX: Float, defaultWidth: Float, defaultColor: String?)? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        switch normalized {
+        case "enter", "enter_wave", "enterwave", "return":
+            return (.enterWave, 0.86, 0.08, nil)
+        case "cmd_enter", "cmdenter", "cmd_enter_wave", "cmdenterwave", "send":
+            return (.cmdEnterWave, 0.86, 0.12, nil)
+        case "copy", "copy_in", "copyin":
+            return (.copyIn, 0.50, 0.08, "#A855F7")
+        case "paste", "paste_out", "pasteout":
+            return (.pasteOut, 0.50, 0.08, "#38BDF8")
+        case "save", "save_glint", "saveglint":
+            return (.saveGlint, 0.50, 0.08, "#22C55E")
+        case "undo", "undo_sweep", "undosweep":
+            return (.undoSweep, 0.50, 0.08, "#F59E0B")
+        case "close", "close_collapse", "closecollapse":
+            return (.closeCollapse, 0.50, 0.08, "#94A3B8")
+        case "shutter", "screenshot", "camera":
+            return (.shutter, 0.50, 0.10, "#FFFFFF")
+        case "spark", "key_spark", "keyspark", "key":
+            return (.keySpark, 0.50, 0.05, nil)
+        case "lang", "language", "language_sweep", "languagesweep":
+            return (.languageSweep, 0.90, 0.14, nil)
+        case "glint", "app_glint", "appglint", "app":
+            return (.appGlint, 0.50, 0.12, nil)
+        default:
+            return nil
+        }
+    }
+
+    private func parseOptionalHexColor(_ raw: String) -> String? {
+        var hex = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hex.hasPrefix("#") {
+            hex.removeFirst()
+        }
+        if hex.count == 3, hex.allSatisfy({ $0.isHexDigit }) {
+            let expanded = hex.map { "\($0)\($0)" }.joined().uppercased()
+            return "#\(expanded)"
+        }
+        if hex.count == 6, hex.allSatisfy({ $0.isHexDigit }) {
+            return "#\(hex.uppercased())"
+        }
+        return nil
+    }
+
+    private func defaultAgentName(for source: String) -> String {
+        switch source.lowercased() {
+        case "v3code", "v3":
+            return "V3"
+        case "t3code", "t3":
+            return "T3"
+        case "claude", "claude-code", "claudecode":
+            return "Claude"
+        case "codex":
+            return "Codex"
+        default:
+            return source
+        }
     }
 
     private func normalizeAppIdentifier(_ raw: String) -> String {
@@ -882,5 +1944,35 @@ public final class BarIPCServer: @unchecked Sendable {
             return "#\(hex.uppercased())"
         }
         return fallback
+    }
+
+    private static func sanitizeJSONDictionary(_ dict: [String: Any]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        out.reserveCapacity(dict.count)
+        for (key, value) in dict {
+            out[key] = sanitizeJSONValue(value)
+        }
+        return out
+    }
+
+    private static func sanitizeJSONValue(_ value: Any) -> Any {
+        switch value {
+        case let str as String:
+            return str
+        case is NSNull:
+            return NSNull()
+        case let arr as [Any]:
+            return arr.map { sanitizeJSONValue($0) }
+        case let dict as [String: Any]:
+            return sanitizeJSONDictionary(dict)
+        case let num as NSNumber:
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue
+            }
+            let d = num.doubleValue
+            return d.isFinite ? num : 0.0
+        default:
+            return String(describing: value)
+        }
     }
 }

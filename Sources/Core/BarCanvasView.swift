@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AppKit
 import CoreGraphics
 import QuartzCore
@@ -36,22 +37,67 @@ private final class RenderLoopTimerBox: @unchecked Sendable {
     }
 }
 
+// MARK: - Crash-Safe State Observer Box (nonisolated deinit safe under Swift 6)
+
+private final class StateObserverBox: @unchecked Sendable {
+    private let stateStore: BarStateStore
+    private var observerID: UUID?
+
+    init(stateStore: BarStateStore) {
+        self.stateStore = stateStore
+    }
+
+    func register(_ handler: @escaping @Sendable (Bool) -> Void) {
+        if let existing = observerID {
+            stateStore.removeStateObserver(existing)
+        }
+        observerID = stateStore.addStateObserver(handler)
+    }
+
+    deinit {
+        if let existing = observerID {
+            stateStore.removeStateObserver(existing)
+            observerID = nil
+        }
+    }
+}
+
 // MARK: - BarCanvasView
 
-/// Full-width 1004x30 pt Touch Bar NSView that receives direct multi-touch input,
-/// routes touches into `GestureEngine`, and drives `BarRendererProtocol` at 0 FPS idle /
-/// on-demand 60 FPS whenever live animation is required.
+/// Full-width Touch Bar NSView that receives direct multi-touch input (and mouse clicks/scrubs
+/// when hosted in a secondary Desktop Preview Window), routes touches into `GestureEngine`,
+/// and drives `BarRendererProtocol` at 0 FPS idle / on-demand 60 FPS whenever live animation is required.
 @MainActor
 public final class BarCanvasView: NSView {
     public let renderer: BarRendererProtocol
     public let stateStore: BarStateStore
     public let gestureEngine: GestureEngine
+    public let isPrimaryCanvas: Bool
+
+    private static var lastPrimaryAdvanceTime: [ObjectIdentifier: CFTimeInterval] = [:]
 
     private let renderTimer = RenderLoopTimerBox()
+    private let stateObserverBox: StateObserverBox?
     private var lastFrameTime: CFTimeInterval = 0
     private var lastRenderTime: CFTimeInterval = 0
     private var lastLayoutBounds: CGRect = .zero
     private var isPaused: Bool = false
+    internal var primaryPreferredWidthConstraint: NSLayoutConstraint?
+
+    // Mouse interaction state for Desktop Preview Window clicking / scrubbing / instrument playing.
+    private static var nextMouseThereminVoiceID: UInt64 = (1 << 60)
+
+    private var mouseDownLocation: CGPoint?
+    private var mouseInitialTarget: BarHitTarget = .none
+    private var mouseMaxMovement: CGFloat = 0
+    private var mouseIsScrubbing: Bool = false
+    private var mouseSwipeTriggered: Bool = false
+    private var activeMousePianoNote: Int? = nil
+    private var activeMouseDrumPad: Int? = nil
+    private var activeMouseGuitarFret: Int? = nil
+    private var activeMouseThereminVoiceID: UInt64? = nil
+    private var activeMouseDJPad: Int? = nil
+    private var mouseInstrumentDragKind: InstrumentKind? = nil
 
     public override var isOpaque: Bool { true }
     public override var acceptsFirstResponder: Bool { false }
@@ -59,11 +105,14 @@ public final class BarCanvasView: NSView {
     public init(
         frame frameRect: NSRect,
         renderer: BarRendererProtocol,
-        stateStore: BarStateStore = .shared
+        stateStore: BarStateStore = .shared,
+        isPrimaryCanvas: Bool = true
     ) {
         self.renderer = renderer
         self.stateStore = stateStore
         self.gestureEngine = GestureEngine(stateStore: stateStore, renderer: renderer)
+        self.isPrimaryCanvas = isPrimaryCanvas
+        self.stateObserverBox = isPrimaryCanvas ? nil : StateObserverBox(stateStore: stateStore)
         super.init(frame: frameRect)
 
         self.wantsLayer = true
@@ -77,7 +126,7 @@ public final class BarCanvasView: NSView {
             renderer.layout(bounds: bounds)
         }
 
-        stateStore.onStateChanged = { [weak self] needsContinuous in
+        let stateHandler: @Sendable (Bool) -> Void = { [weak self] needsContinuous in
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     self?.handleStateChanged(needsContinuous: needsContinuous)
@@ -90,6 +139,12 @@ public final class BarCanvasView: NSView {
                 }
             }
         }
+
+        if isPrimaryCanvas {
+            stateStore.onStateChanged = stateHandler
+        } else {
+            stateObserverBox?.register(stateHandler)
+        }
     }
 
     @available(*, unavailable)
@@ -98,6 +153,10 @@ public final class BarCanvasView: NSView {
     }
 
     // MARK: - View Layout & Lifecycle
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return !isPrimaryCanvas
+    }
 
     public override func layout() {
         super.layout()
@@ -114,23 +173,39 @@ public final class BarCanvasView: NSView {
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         layer?.backgroundColor = NSColor.black.cgColor
-        if window != nil && bounds.width > 1 && bounds.height > 1 {
-            if bounds != lastLayoutBounds {
-                lastLayoutBounds = bounds
-                renderer.layout(bounds: bounds)
+        if let win = window {
+            // Snap 1:1 to the actual physical Touch Bar NSWindow width (1004 pt on 16"/M1/M2, 1085 pt on 2016–2019 no-Esc).
+            if isPrimaryCanvas,
+               let widthConstraint = primaryPreferredWidthConstraint,
+               win.frame.width >= 600.0 && win.frame.width <= 1600.0,
+               abs(widthConstraint.constant - win.frame.width) > 0.5 {
+                widthConstraint.constant = win.frame.width
+                needsLayout = true
             }
-            if !isPaused {
-                renderSingleFrame(dt: 0)
-                if stateStore.needsContinuousAnimation() {
-                    startAnimationLoopIfNeeded()
+            if bounds.width > 1 && bounds.height > 1 {
+                if bounds != lastLayoutBounds {
+                    lastLayoutBounds = bounds
+                    renderer.layout(bounds: bounds)
                 }
+                if !isPaused {
+                    renderSingleFrame(dt: 0)
+                    if stateStore.needsContinuousAnimation() {
+                        startAnimationLoopIfNeeded()
+                    }
+                }
+            }
+        } else {
+            releaseActiveMouseInstrumentVoice()
+            if !isPrimaryCanvas {
+                renderTimer.stop()
             }
         }
     }
 
-    /// Suspends the 60 Hz render loop (used when Touch Bar is dismissed).
+    /// Suspends the 60 Hz render loop (used when Touch Bar or Preview Window is dismissed).
     public func pauseRendering() {
         isPaused = true
+        releaseActiveMouseInstrumentVoice()
         renderTimer.stop()
     }
 
@@ -177,6 +252,385 @@ public final class BarCanvasView: NSView {
     public override func touchesCancelled(with event: NSEvent) {
         gestureEngine.handleTouchesCancelled(with: event, in: self)
         wakeIfAnimating()
+    }
+
+    // MARK: - Mouse Interaction (Desktop Preview Window)
+
+    private func localPoint(from event: NSEvent) -> CGPoint {
+        let raw = convert(event.locationInWindow, from: nil)
+        if !isPrimaryCanvas, let t = superview?.layer?.sublayerTransform,
+           t.m11 > 0.01, t.m22 > 0.01,
+           (abs(t.m11 - 1.0) > 0.001 || abs(t.m22 - 1.0) > 0.001) {
+            return CGPoint(
+                x: max(0, min(bounds.width, raw.x / t.m11)),
+                y: max(0, min(bounds.height, raw.y / t.m22))
+            )
+        }
+        return raw
+    }
+
+    private func resetNormalMouseState() {
+        mouseDownLocation = nil
+        mouseInitialTarget = .none
+        mouseMaxMovement = 0
+        mouseIsScrubbing = false
+        mouseSwipeTriggered = false
+    }
+
+    private var hasActiveMouseInstrumentState: Bool {
+        activeMousePianoNote != nil
+            || activeMouseDrumPad != nil
+            || activeMouseGuitarFret != nil
+            || activeMouseThereminVoiceID != nil
+            || activeMouseDJPad != nil
+            || mouseInstrumentDragKind != nil
+    }
+
+    private static func allocateMouseThereminVoiceID() -> UInt64 {
+        let id = nextMouseThereminVoiceID
+        nextMouseThereminVoiceID &+= 1
+        if nextMouseThereminVoiceID < (1 << 60) {
+            nextMouseThereminVoiceID = (1 << 60)
+        }
+        return id
+    }
+
+    private func releaseActiveMousePianoNote() {
+        guard let note = activeMousePianoNote else { return }
+        activeMousePianoNote = nil
+        stateStore.systemDelegate?.pianoNoteOff(midiNote: note)
+        wakeIfAnimating()
+    }
+
+    private func releaseActiveMouseDrumPad() {
+        guard let pad = activeMouseDrumPad else { return }
+        activeMouseDrumPad = nil
+        stateStore.systemDelegate?.drumPadRelease(index: pad)
+        wakeIfAnimating()
+    }
+
+    private func releaseActiveMouseGuitarFret() {
+        guard let fret = activeMouseGuitarFret else { return }
+        activeMouseGuitarFret = nil
+        stateStore.systemDelegate?.guitarRelease(fret: fret)
+        wakeIfAnimating()
+    }
+
+    private func releaseActiveMouseThereminVoice() {
+        guard let voiceID = activeMouseThereminVoiceID else { return }
+        activeMouseThereminVoiceID = nil
+        stateStore.systemDelegate?.thereminVoiceEnded(id: voiceID)
+        wakeIfAnimating()
+    }
+
+    private func releaseActiveMouseDJPad() {
+        guard let pad = activeMouseDJPad else { return }
+        activeMouseDJPad = nil
+        stateStore.systemDelegate?.djPadRelease(index: pad)
+        wakeIfAnimating()
+    }
+
+    private func releaseActiveMouseInstrumentVoice() {
+        releaseActiveMousePianoNote()
+        releaseActiveMouseDrumPad()
+        releaseActiveMouseGuitarFret()
+        releaseActiveMouseThereminVoice()
+        releaseActiveMouseDJPad()
+        mouseInstrumentDragKind = nil
+    }
+
+    private func resolveMouseThereminCoordinates(
+        at loc: CGPoint,
+        state: BarRenderState
+    ) -> (normX: Float, normY: Float)? {
+        let directHit = renderer.hitTestAction(at: loc, state: state)
+        if case .thereminSurface(let normX, let normY) = directHit {
+            return (max(0.0, min(1.0, normX)), max(0.0, min(1.0, normY)))
+        }
+        // Keep continuous XY glide smooth if the mouse drifts slightly above/below the 30pt strip over the ribbon.
+        if directHit == .none && loc.x >= 0 && loc.x <= bounds.width {
+            let probe = CGPoint(x: loc.x, y: bounds.midY)
+            if case .thereminSurface(let normX, _) = renderer.hitTestAction(at: probe, state: state) {
+                let normY = Float(max(0.0, min(1.0, loc.y / max(1.0, bounds.height))))
+                return (max(0.0, min(1.0, normX)), normY)
+            }
+        }
+        return nil
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        let loc = localPoint(from: event)
+        guard bounds.contains(loc) else { return }
+
+        let currentState = stateStore.state
+        if currentState.instrument.isActive {
+            resetNormalMouseState()
+            releaseActiveMouseInstrumentVoice()
+
+            let target = renderer.hitTestAction(at: loc, state: currentState)
+            switch target {
+            case .pianoKey(let note):
+                activeMousePianoNote = note
+                mouseInstrumentDragKind = .piano
+                stateStore.systemDelegate?.pianoNoteOn(midiNote: note, velocity: 0.92)
+                wakeIfAnimating()
+            case .drumPad(let index):
+                activeMouseDrumPad = index
+                mouseInstrumentDragKind = .drums
+                stateStore.systemDelegate?.drumPadHit(index: index, velocity: 0.95)
+                wakeIfAnimating()
+            case .guitarFret(let index):
+                activeMouseGuitarFret = index
+                mouseInstrumentDragKind = .guitar
+                stateStore.systemDelegate?.guitarPluck(fret: index, velocity: 0.92)
+                wakeIfAnimating()
+            case .thereminSurface(let normX, let normY):
+                let voiceID = Self.allocateMouseThereminVoiceID()
+                activeMouseThereminVoiceID = voiceID
+                mouseInstrumentDragKind = .theremin
+                let clampedX = max(0.0, min(1.0, normX))
+                let clampedY = max(0.0, min(1.0, normY))
+                stateStore.systemDelegate?.thereminVoiceBegan(id: voiceID, normX: clampedX, normY: clampedY)
+                wakeIfAnimating()
+            case .djPad(let index):
+                activeMouseDJPad = index
+                mouseInstrumentDragKind = .dj
+                stateStore.systemDelegate?.djPadPress(index: index, velocity: 0.95)
+                wakeIfAnimating()
+            case .instrumentExit:
+                stateStore.systemDelegate?.exitInstrumentMode()
+                wakeIfAnimating()
+            case .instrumentSelect(let kind):
+                stateStore.systemDelegate?.selectInstrument(kind)
+                wakeIfAnimating()
+            case .instrumentOctaveDown:
+                stateStore.systemDelegate?.instrumentShiftOctave(delta: -1)
+                wakeIfAnimating()
+            case .instrumentOctaveUp:
+                stateStore.systemDelegate?.instrumentShiftOctave(delta: 1)
+                wakeIfAnimating()
+            case .instrumentToneCycle:
+                stateStore.systemDelegate?.instrumentCycleTone()
+                wakeIfAnimating()
+            case .instrumentJamSyncToggle:
+                stateStore.systemDelegate?.instrumentToggleJamSync()
+                wakeIfAnimating()
+            case .instrumentAutoTuneToggle:
+                stateStore.systemDelegate?.instrumentToggleAutoTune()
+                wakeIfAnimating()
+            default:
+                break
+            }
+            return
+        }
+
+        releaseActiveMouseInstrumentVoice()
+        mouseDownLocation = loc
+        mouseMaxMovement = 0
+        mouseIsScrubbing = false
+        mouseSwipeTriggered = false
+        mouseInitialTarget = renderer.hitTestAction(at: loc, state: currentState)
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        let currentState = stateStore.state
+        if currentState.instrument.isActive {
+            guard let dragKind = mouseInstrumentDragKind else { return }
+            if dragKind != currentState.instrument.kind {
+                releaseActiveMouseInstrumentVoice()
+                return
+            }
+
+            let loc = localPoint(from: event)
+            switch dragKind {
+            case .piano:
+                guard bounds.contains(loc) else {
+                    releaseActiveMousePianoNote()
+                    return
+                }
+                let target = renderer.hitTestAction(at: loc, state: currentState)
+                if case .pianoKey(let newNote) = target {
+                    if let oldNote = activeMousePianoNote {
+                        if newNote != oldNote {
+                            stateStore.systemDelegate?.pianoNoteOff(midiNote: oldNote)
+                            activeMousePianoNote = newNote
+                            stateStore.systemDelegate?.pianoNoteOn(midiNote: newNote, velocity: 0.85)
+                            wakeIfAnimating()
+                        }
+                    } else {
+                        activeMousePianoNote = newNote
+                        stateStore.systemDelegate?.pianoNoteOn(midiNote: newNote, velocity: 0.85)
+                        wakeIfAnimating()
+                    }
+                } else {
+                    releaseActiveMousePianoNote()
+                }
+
+            case .drums:
+                guard bounds.contains(loc) else {
+                    releaseActiveMouseDrumPad()
+                    return
+                }
+                let target = renderer.hitTestAction(at: loc, state: currentState)
+                if case .drumPad(let newPad) = target {
+                    if let oldPad = activeMouseDrumPad {
+                        if newPad != oldPad {
+                            stateStore.systemDelegate?.drumPadRelease(index: oldPad)
+                            activeMouseDrumPad = newPad
+                            stateStore.systemDelegate?.drumPadHit(index: newPad, velocity: 0.90)
+                            wakeIfAnimating()
+                        }
+                    } else {
+                        activeMouseDrumPad = newPad
+                        stateStore.systemDelegate?.drumPadHit(index: newPad, velocity: 0.90)
+                        wakeIfAnimating()
+                    }
+                } else {
+                    releaseActiveMouseDrumPad()
+                }
+
+            case .guitar:
+                guard bounds.contains(loc) else {
+                    releaseActiveMouseGuitarFret()
+                    return
+                }
+                let target = renderer.hitTestAction(at: loc, state: currentState)
+                if case .guitarFret(let newFret) = target {
+                    if let oldFret = activeMouseGuitarFret {
+                        if newFret != oldFret {
+                            stateStore.systemDelegate?.guitarRelease(fret: oldFret)
+                            activeMouseGuitarFret = newFret
+                            stateStore.systemDelegate?.guitarPluck(fret: newFret, velocity: 0.82)
+                            wakeIfAnimating()
+                        }
+                    } else {
+                        activeMouseGuitarFret = newFret
+                        stateStore.systemDelegate?.guitarPluck(fret: newFret, velocity: 0.82)
+                        wakeIfAnimating()
+                    }
+                } else {
+                    releaseActiveMouseGuitarFret()
+                }
+
+            case .theremin:
+                if let (normX, normY) = resolveMouseThereminCoordinates(at: loc, state: currentState) {
+                    if let voiceID = activeMouseThereminVoiceID {
+                        stateStore.systemDelegate?.thereminVoiceMoved(id: voiceID, normX: normX, normY: normY)
+                    } else {
+                        let voiceID = Self.allocateMouseThereminVoiceID()
+                        activeMouseThereminVoiceID = voiceID
+                        stateStore.systemDelegate?.thereminVoiceBegan(id: voiceID, normX: normX, normY: normY)
+                    }
+                    wakeIfAnimating()
+                } else {
+                    releaseActiveMouseThereminVoice()
+                }
+
+            case .dj:
+                guard bounds.contains(loc) else {
+                    releaseActiveMouseDJPad()
+                    return
+                }
+                let target = renderer.hitTestAction(at: loc, state: currentState)
+                if case .djPad(let newPad) = target {
+                    if let oldPad = activeMouseDJPad {
+                        if newPad != oldPad {
+                            stateStore.systemDelegate?.djPadRelease(index: oldPad)
+                            activeMouseDJPad = newPad
+                            stateStore.systemDelegate?.djPadPress(index: newPad, velocity: 0.90)
+                            wakeIfAnimating()
+                        }
+                    } else {
+                        activeMouseDJPad = newPad
+                        stateStore.systemDelegate?.djPadPress(index: newPad, velocity: 0.90)
+                        wakeIfAnimating()
+                    }
+                } else {
+                    releaseActiveMouseDJPad()
+                }
+            }
+            return
+        }
+
+        if hasActiveMouseInstrumentState {
+            releaseActiveMouseInstrumentVoice()
+            return
+        }
+
+        guard let startLoc = mouseDownLocation else { return }
+        let loc = localPoint(from: event)
+        let dx = loc.x - startLoc.x
+        let dy = loc.y - startLoc.y
+        mouseMaxMovement = max(mouseMaxMovement, hypot(dx, dy))
+
+        if mouseIsScrubbing {
+            gestureEngine.performMediaScrub(at: loc, in: self)
+            wakeIfAnimating()
+        } else if case .mediaScrub = mouseInitialTarget, abs(dx) >= 4.0 {
+            mouseIsScrubbing = true
+            gestureEngine.performMediaScrub(at: loc, in: self)
+            wakeIfAnimating()
+        } else if !mouseSwipeTriggered,
+                  case .mediaPlayPause = mouseInitialTarget,
+                  abs(dx) >= GestureEngine.mediaTrackSwipeThreshold {
+            mouseSwipeTriggered = true
+            gestureEngine.triggerMediaTrackSwipe(dx: dx)
+            wakeIfAnimating()
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        if hasActiveMouseInstrumentState || stateStore.state.instrument.isActive {
+            releaseActiveMouseInstrumentVoice()
+            resetNormalMouseState()
+            return
+        }
+
+        guard let startLoc = mouseDownLocation else { return }
+        let loc = localPoint(from: event)
+        let initialTarget = mouseInitialTarget
+        let maxMove = mouseMaxMovement
+        let wasScrubbing = mouseIsScrubbing
+        let wasSwipe = mouseSwipeTriggered
+
+        resetNormalMouseState()
+
+        if wasScrubbing || wasSwipe {
+            return
+        }
+
+        let dx = loc.x - startLoc.x
+        if case .mediaPlayPause = initialTarget, abs(dx) >= GestureEngine.mediaTrackSwipeThreshold {
+            gestureEngine.triggerMediaTrackSwipe(dx: dx)
+            wakeIfAnimating()
+            return
+        }
+
+        var target = renderer.hitTestAction(at: loc, state: stateStore.state)
+        if target == .none && maxMove < 10.0 {
+            target = initialTarget
+        }
+        guard target != .none else { return }
+
+        let barWidth = bounds.width > 10.0 ? bounds.width : 1004.0
+        gestureEngine.executeHitTarget(target, at: loc, barWidth: barWidth, triggerRipple: true)
+        wakeIfAnimating()
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        guard !isPrimaryCanvas else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        let loc = localPoint(from: event)
+        let target = renderer.hitTestAction(at: loc, state: stateStore.state)
+        if case .app(let bundleId) = target {
+            let barWidth = bounds.width > 10.0 ? bounds.width : 1004.0
+            gestureEngine.triggerAppLongPress(bundleId: bundleId, at: loc, barWidth: barWidth)
+            wakeIfAnimating()
+        } else {
+            super.rightMouseDown(with: event)
+        }
     }
 
     // MARK: - 0 FPS Idle / On-Demand 60 FPS Render Loop
@@ -228,7 +682,22 @@ public final class BarCanvasView: NSView {
         lastFrameTime = now
         let dt = max(0.001, min(rawDt, 0.05))
 
-        let currentState = stateStore.advanceAnimation(dt: dt)
+        let storeKey = ObjectIdentifier(stateStore)
+        let currentState: BarRenderState
+        if isPrimaryCanvas {
+            Self.lastPrimaryAdvanceTime[storeKey] = now
+            currentState = stateStore.advanceAnimation(dt: dt)
+        } else {
+            // Avoid double-advancing animationTime when primary Touch Bar is actively ticking;
+            // still advance smoothly if primary is paused/hidden or on non-Touch-Bar Macs.
+            let lastPrimary = Self.lastPrimaryAdvanceTime[storeKey] ?? 0
+            if now - lastPrimary > 0.05 {
+                currentState = stateStore.advanceAnimation(dt: dt)
+            } else {
+                currentState = stateStore.state
+            }
+        }
+
         if bounds.width > 1 && bounds.height > 1 {
             renderer.render(state: currentState, dt: dt)
             lastRenderTime = now
@@ -253,6 +722,7 @@ public final class BarCanvasView: NSView {
 private final class SessionObserverBag: @unchecked Sendable {
     var workspaceTokens: [NSObjectProtocol] = []
     var distributedTokens: [NSObjectProtocol] = []
+    var configObserverID: UUID?
     var representWorkItem: DispatchWorkItem?
 
     func cancelRepresent() {
@@ -262,6 +732,9 @@ private final class SessionObserverBag: @unchecked Sendable {
 
     deinit {
         representWorkItem?.cancel()
+        if let configObserverID {
+            BarConfigStore.shared.removeObserver(configObserverID)
+        }
         let wsCenter = NSWorkspace.shared.notificationCenter
         for token in workspaceTokens {
             wsCenter.removeObserver(token)
@@ -282,9 +755,61 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
     public nonisolated static let canvasItemIdentifier = NSTouchBarItem.Identifier("com.baros.touchbar.canvas")
     public nonisolated static let defaultTrayIdentifier = "com.baros.touchbar.systemmodal"
 
+    private nonisolated static let modelsWithoutPhysicalEscape: Set<String> = [
+        "MacBookPro13,2", // 13" 2016 Touch Bar
+        "MacBookPro13,3", // 15" 2016 Touch Bar
+        "MacBookPro14,2", // 13" 2017 Touch Bar
+        "MacBookPro14,3", // 15" 2017 Touch Bar
+        "MacBookPro15,1", // 15" 2018 / 2019 Touch Bar
+        "MacBookPro15,2", // 13" 2018 / 2019 Touch Bar (4 TB3)
+        "MacBookPro15,3", // 15" 2019 Vega Touch Bar
+        "MacBookPro15,4", // 13" 2019 Touch Bar (2 TB3)
+    ]
+
+    /// Reads the Mac hardware model identifier (e.g. `"MacBookPro16,1"`, `"MacBookPro17,1"`, `"Mac14,7"`).
+    public nonisolated static func detectHardwareModel() -> String {
+        var size: Int = 0
+        guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 1 else {
+            return ""
+        }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("hw.model", &buffer, &size, nil, 0) == 0 else {
+            return ""
+        }
+        if let nulIndex = buffer.firstIndex(of: 0) {
+            return String(decoding: buffer[..<nulIndex].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        }
+        return String(decoding: buffer.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    /// Returns `true` for 2016-2019 Touch Bar MacBook Pros that lack a physical Escape key,
+    /// and `false` for 16" 2019 (`MacBookPro16,1`), 13" 2020 Intel (`MacBookPro16,2`/`16,3`),
+    /// 13" M1 (`MacBookPro17,1`), 13" M2 (`Mac14,7`), and all other Macs.
+    public nonisolated static func modelLacksPhysicalEscape(_ model: String = detectHardwareModel()) -> Bool {
+        modelsWithoutPhysicalEscape.contains(model)
+    }
+
+    /// Resolves whether the software virtual Escape key should be rendered on the Touch Bar.
+    public nonisolated static func computeNeedsVirtualEsc(
+        configMode: String = BarConfigStore.shared.current.virtualEscMode
+    ) -> Bool {
+        switch configMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "always":
+            return true
+        case "never":
+            return false
+        default:
+            return modelLacksPhysicalEscape()
+        }
+    }
+
     public let canvasView: BarCanvasView
     public let trayIdentifier: String
     public private(set) var isPresented: Bool = false
+
+    public var currentCanvasBounds: CGRect {
+        canvasView.bounds
+    }
 
     private nonisolated let gestureEngineRef: GestureEngine
     private var touchBar: NSTouchBar?
@@ -296,16 +821,21 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
         stateStore: BarStateStore = .shared,
         trayIdentifier: String = TouchBarSessionController.defaultTrayIdentifier
     ) {
+        let initialSize = BarOSGetTouchBarPlacementSize()
+        let initialWidth = initialSize.width > 100.0 ? initialSize.width : 1004.0
+        let initialHeight = initialSize.height > 10.0 ? initialSize.height : 30.0
         let view = BarCanvasView(
-            frame: NSRect(x: 0, y: 0, width: 1004, height: 30),
+            frame: NSRect(x: 0, y: 0, width: initialWidth, height: initialHeight),
             renderer: renderer,
-            stateStore: stateStore
+            stateStore: stateStore,
+            isPrimaryCanvas: true
         )
         self.canvasView = view
         self.gestureEngineRef = view.gestureEngine
         self.trayIdentifier = trayIdentifier
         super.init()
         configureCanvasConstraints()
+        applyVirtualEscSetting(configMode: BarConfigStore.shared.current.virtualEscMode)
         registerLifecycleObservers()
     }
 
@@ -318,15 +848,21 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
         self.trayIdentifier = trayIdentifier
         super.init()
         configureCanvasConstraints()
+        applyVirtualEscSetting(configMode: BarConfigStore.shared.current.virtualEscMode)
         registerLifecycleObservers()
     }
 
     // MARK: - Public Controls
 
-    /// Presents BarOS across the full 1004x30 pt Touch Bar width without the system close box.
+    /// Presents BarOS across the full Touch Bar width without the system close box.
     public func present() {
         shouldBePresented = true
         observers.cancelRepresent()
+        guard BarOSHasDFRHardware() else {
+            isPresented = false
+            canvasView.pauseRendering()
+            return
+        }
         ensureTouchBar()
         guard let bar = touchBar else { return }
 
@@ -379,12 +915,35 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
 
     // MARK: - Private Setup & Wake/Unlock Re-Presentation
 
+    private func applyVirtualEscSetting(configMode: String) {
+        let needsEsc = Self.computeNeedsVirtualEsc(configMode: configMode)
+        let store = canvasView.stateStore
+        store.update { state in
+            state.needsVirtualEsc = needsEsc
+        }
+        if store !== BarStateStore.shared {
+            BarStateStore.shared.update { state in
+                state.needsVirtualEsc = needsEsc
+            }
+        }
+    }
+
     private func configureCanvasConstraints() {
+        let placementSize = BarOSGetTouchBarPlacementSize()
+        let targetWidth = placementSize.width > 100.0 ? placementSize.width : 1004.0
+        let targetHeight = placementSize.height > 10.0 ? placementSize.height : 30.0
+
         canvasView.translatesAutoresizingMaskIntoConstraints = false
-        canvasView.heightAnchor.constraint(equalToConstant: 30.0).isActive = true
-        let widthPref = canvasView.widthAnchor.constraint(equalToConstant: 1085.0)
+        canvasView.heightAnchor.constraint(equalToConstant: targetHeight).isActive = true
+
+        // Match the exact physical Touch Bar placement width (1004 pt on 16"/M1/M2, 1085 pt on 2016–2019 no-Esc)
+        // using .defaultLow priority so NSTouchBar's layout engine binds 1:1 to the physical window width
+        // without clipping the far-right clock & instruments button beyond the OLED bezel.
+        let widthPref = canvasView.widthAnchor.constraint(equalToConstant: targetWidth)
         widthPref.priority = .defaultLow
         widthPref.isActive = true
+        canvasView.primaryPreferredWidthConstraint = widthPref
+
         canvasView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         canvasView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
@@ -400,6 +959,19 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
     }
 
     private func registerLifecycleObservers() {
+        let store = canvasView.stateStore
+        observers.configObserverID = BarConfigStore.shared.addObserver { cfg in
+            let needsEsc = TouchBarSessionController.computeNeedsVirtualEsc(configMode: cfg.virtualEscMode)
+            store.update { state in
+                state.needsVirtualEsc = needsEsc
+            }
+            if store !== BarStateStore.shared {
+                BarStateStore.shared.update { state in
+                    state.needsVirtualEsc = needsEsc
+                }
+            }
+        }
+
         let wsCenter = NSWorkspace.shared.notificationCenter
         let wakeToken = wsCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -407,7 +979,7 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.scheduleRePresentationAfterSystemEvent()
+                self?.scheduleRePresentationAfterSystemEvent(delay: 0.45)
             }
         }
         let screenWakeToken = wsCenter.addObserver(
@@ -416,10 +988,20 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.scheduleRePresentationAfterSystemEvent()
+                self?.scheduleRePresentationAfterSystemEvent(delay: 0.45)
             }
         }
-        observers.workspaceTokens = [wakeToken, screenWakeToken]
+        // Keep BarOS + always-on clock pinned when entering/exiting macOS Full Screen Spaces.
+        let spaceToken = wsCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.scheduleRePresentationAfterSystemEvent(delay: 0.25)
+            }
+        }
+        observers.workspaceTokens = [wakeToken, screenWakeToken, spaceToken]
 
         let distCenter = DistributedNotificationCenter.default()
         let unlockToken = distCenter.addObserver(
@@ -428,13 +1010,13 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.scheduleRePresentationAfterSystemEvent()
+                self?.scheduleRePresentationAfterSystemEvent(delay: 0.45)
             }
         }
         observers.distributedTokens = [unlockToken]
     }
 
-    private func scheduleRePresentationAfterSystemEvent() {
+    private func scheduleRePresentationAfterSystemEvent(delay: TimeInterval = 0.45) {
         guard shouldBePresented else { return }
         observers.cancelRepresent()
 
@@ -442,6 +1024,11 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
         let workItem = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.shouldBePresented else { return }
+                guard BarOSHasDFRHardware() else {
+                    self.isPresented = false
+                    self.canvasView.pauseRendering()
+                    return
+                }
                 self.ensureTouchBar()
                 guard let bar = self.touchBar else { return }
                 BarOSDisableCloseBox()
@@ -453,6 +1040,6 @@ public final class TouchBarSessionController: NSObject, NSTouchBarDelegate {
             }
         }
         observers.representWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 }

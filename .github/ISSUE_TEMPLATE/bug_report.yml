@@ -1,0 +1,72 @@
+name: Bug Report
+description: Report a bug, Touch Bar glitch, or telemetry/sensor issue in BarOS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **BarOS**!
+        Before submitting, please run `barctl doctor` in Terminal (or click **Menu Bar → Copy Diagnostics**) and paste the JSON output below.
+
+  - type: dropdown
+    id: mac_model
+    attributes:
+      label: Mac Model
+      description: Which Mac are you running BarOS on?
+      options:
+        - MacBook Pro 13" (M1 / M2 Apple Silicon)
+        - MacBook Pro 16" (2019 Intel)
+        - MacBook Pro 13" / 15" (2016–2020 Intel)
+        - Non-Touch-Bar Mac (Desktop Preview Window)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version
+      placeholder: "e.g., macOS 15.4 / 14.7 / 13.6"
+    validations:
+      required: true
+
+  - type: input
+    id: baros_version
+    attributes:
+      label: BarOS Version
+      placeholder: "e.g., 0.2.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: Diagnostics (`barctl doctor` or Menu Bar → Copy Diagnostics)
+      description: Paste the JSON output from `barctl doctor` (no personal secrets are included).
+      render: json
+      placeholder: |
+        {
+          "ok": true,
+          "version": "0.2.0",
+          "hardwareModel": "MacBookPro17,1",
+          ...
+        }
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & steps to reproduce
+      description: Describe what went wrong and how we can reproduce it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior & additional context
+      description: Optional screenshots (you can export @2x PNG from Touch Bar Preview → Save PNG) or logs.
+    validations:
+      required: false

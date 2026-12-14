@@ -3,17 +3,32 @@ import AppKit
 import CoreGraphics
 import QuartzCore
 
-/// Raw multi-touch gesture recognizer for `NSTouchTypeDirect` touches on the 1004x30 pt Touch Bar.
+/// Raw multi-touch gesture recognizer for `NSTouchTypeDirect` touches on the Touch Bar.
 ///
 /// Supported gestures:
+/// - **Polyphonic OLED Musical Instruments Mode (`state.instrument.isActive`):** bypasses 2F/3F/4F
+///   system gestures so every direct finger independently plays the active instrument:
+///   - Piano: polyphonic chords (up to 10 fingers) + multi-finger glissando
+///   - Drums: polyphonic 8-pad multi-finger drumming + pad-to-pad slide triggers
+///   - Guitar: polyphonic 12-fret plucking + smooth fret slides
+///   - Theremin: simultaneous continuous XY voices with monotonic voice IDs
+///   - DJ: polyphonic 8-pad beat- & key-synced performance FX + pad-to-pad slides
+///   - Toolbar controls: `.instrumentExit`, `.instrumentSelect`, `.instrumentOctaveDown`,
+///     `.instrumentOctaveUp`, `.instrumentToneCycle`, `.instrumentJamSyncToggle`,
+///     `.instrumentAutoTuneToggle`
 /// - **2-finger horizontal slide anywhere:** continuous volume control (full 0..1 sweep across ~45% width)
-///   with HUD feedback and light alignment haptic detents every ~6% step.
+///   with HUD feedback and light alignment haptic detents every ~6% step. Works even over Handy / HUD.
 /// - **3-finger horizontal slide anywhere:** continuous display brightness control + HUD feedback.
+///   Works even over Handy / HUD.
 /// - **2-finger tap (< 260ms, < 14pt movement):** play/pause toggle + brief toast HUD.
+/// - **3-finger tap (< 260ms, < 14pt movement, never promoted to slide):** `delegate.handleThreeFingerTap()`.
+/// - **4-finger tap (< 280ms, < 16pt movement):** `delegate.handleFourFingerTap()`.
+/// - **1-finger horizontal swipe (>= 24pt) on `.mediaPlayPause`:** right -> `nextTrack()`, left -> `previousTrack()` + toast.
+/// - **1-finger long-press (>= 450ms, < 10pt) on `.app(bundleId)`:** `delegate.handleAppLongPress(bundleId:)`.
 /// - **1-finger tap / drag:** hit-tests `BarRendererProtocol.hitTestAction(at:state:)` for `.mediaScrub`
-///   continuous scrubbing, or taps on `.app`, `.mediaPlayPause`, `.notification`, `.actionSlot`.
+///   continuous scrubbing or taps across all `BarHitTarget` cases, triggering a 240ms Metal touch ripple.
 /// - **Anti-typo palm rejection:** ignores 1-finger grazing taps (< 35ms contact or within 140ms of a
-///   recorded keystroke) while never blocking 2-finger or 3-finger gestures.
+///   recorded keystroke) while never blocking multi-finger gestures.
 public final class GestureEngine: @unchecked Sendable {
 
     // MARK: - Tuning Constants
@@ -33,6 +48,21 @@ public final class GestureEngine: @unchecked Sendable {
     /// Horizontal centroid travel (points) to promote a 2-finger hold into a volume slide.
     private static let twoFingerSlideThreshold: CGFloat = 9.0
 
+    /// Maximum duration (seconds) for a 3-finger tap.
+    public static let threeFingerTapMaxDuration: TimeInterval = 0.260
+
+    /// Maximum displacement (points) for a 3-finger tap.
+    public static let threeFingerTapMaxMovement: CGFloat = 14.0
+
+    /// Horizontal centroid travel (points) to promote a 3-finger hold into a brightness slide.
+    private static let threeFingerSlideThreshold: CGFloat = 9.0
+
+    /// Maximum duration (seconds) for a 4-finger tap.
+    public static let fourFingerTapMaxDuration: TimeInterval = 0.280
+
+    /// Maximum displacement (points) for a 4-finger tap.
+    public static let fourFingerTapMaxMovement: CGFloat = 16.0
+
     /// Minimum contact duration (seconds) for a 1-finger tap (rejects < 35ms grazing touches).
     public static let minSingleTapDuration: TimeInterval = 0.035
 
@@ -44,6 +74,15 @@ public final class GestureEngine: @unchecked Sendable {
 
     /// Horizontal travel (points) to begin continuous `.mediaScrub` dragging.
     private static let mediaScrubDragThreshold: CGFloat = 4.0
+
+    /// Horizontal travel (points) on `.mediaPlayPause` to skip to next/previous track.
+    public static let mediaTrackSwipeThreshold: CGFloat = 24.0
+
+    /// Hold duration (seconds) on `.app(bundleId)` to trigger app long-press.
+    public static let appLongPressDuration: TimeInterval = 0.450
+
+    /// Maximum displacement (points) allowed during an app long-press hold.
+    public static let appLongPressMaxMovement: CGFloat = 10.0
 
     /// Default physical Touch Bar width on MacBook Pro 16" 2019.
     private static let fallbackBarWidth: CGFloat = 1004.0
@@ -83,7 +122,9 @@ public final class GestureEngine: @unchecked Sendable {
         case mediaScrubbing
         case twoFingerPending
         case twoFingerVolumeSlide
+        case threeFingerPending
         case threeFingerBrightnessSlide
+        case fourFingerPending
         case multiFingerSettling
     }
 
@@ -100,25 +141,47 @@ public final class GestureEngine: @unchecked Sendable {
     private var mode: GestureMode = .idle
     private var sessionStartTime: TimeInterval = 0
     private var maxFingerCountInSession: Int = 0
+    private var lastBarWidth: CGFloat = GestureEngine.fallbackBarWidth
 
     // Single-finger state.
     private var initialSingleTarget: BarHitTarget = .none
     private var singleTouchStartLocation: CGPoint = .zero
     private var singleTouchStartTime: TimeInterval = 0
     private var singleTouchMaxMovement: CGFloat = 0
+    private var singleTouchSessionToken: UInt64 = 0
+    private var appLongPressWorkItem: DispatchWorkItem?
 
     // Multi-finger state.
     private var twoFingerStartCentroidX: CGFloat = 0
     private var twoFingerMaxMovement: CGFloat = 0
+    private var threeFingerStartCentroidX: CGFloat = 0
+    private var threeFingerMaxMovement: CGFloat = 0
+    private var fourFingerStartCentroidX: CGFloat = 0
+    private var fourFingerMaxMovement: CGFloat = 0
     private var lastCentroidX: CGFloat = 0
     private var lastHapticVolumeAnchor: Float?
     private var lastHapticBrightnessAnchor: Float?
+
+    // Polyphonic multi-touch Musical Instruments mode state.
+    private var instrumentPianoNotes: [TouchID: Int] = [:]
+    private var instrumentDrumPads: [TouchID: Int] = [:]
+    private var instrumentGuitarFrets: [TouchID: Int] = [:]
+    private var instrumentThereminIDs: [TouchID: UInt64] = [:]
+    private var instrumentDJPads: [TouchID: Int] = [:]
+    private var nextThereminVoiceID: UInt64 = 1
+    private var instrumentPlayingTouchIDs: Set<TouchID> = []
+    private var instrumentPendingControlTouch: (id: TouchID, target: BarHitTarget)? = nil
+    private var lastTrackedInstrumentKind: InstrumentKind? = nil
 
     // MARK: - Initialization
 
     public init(stateStore: BarStateStore = .shared, renderer: BarRendererProtocol) {
         self.stateStore = stateStore
         self.renderer = renderer
+    }
+
+    deinit {
+        appLongPressWorkItem?.cancel()
     }
 
     // MARK: - Anti-Typo Keystroke Tracking (Thread-Safe)
@@ -139,6 +202,8 @@ public final class GestureEngine: @unchecked Sendable {
 
     @MainActor
     public func reset() {
+        releaseAllInstrumentTouches()
+        lastTrackedInstrumentKind = nil
         activeTouches.removeAll()
         resetSessionFields()
         publishTouchState(activeCount: 0, centroidX: nil, barWidth: Self.fallbackBarWidth)
@@ -148,6 +213,17 @@ public final class GestureEngine: @unchecked Sendable {
     public func handleTouchesBegan(with event: NSEvent, in view: NSView) {
         let now = eventTimestamp(event)
         let barWidth = effectiveBarWidth(for: view)
+        lastBarWidth = barWidth
+
+        let currentState = stateStore.state
+        if currentState.instrument.isActive {
+            handleInstrumentTouchesBegan(with: event, in: view, state: currentState, now: now, barWidth: barWidth)
+            return
+        }
+        if hasActiveInstrumentState {
+            releaseAllInstrumentTouches()
+        }
+        lastTrackedInstrumentKind = nil
 
         // Reconcile against AppKit's authoritative active touching set to avoid ghost touches.
         let touchingSet = directTouches(from: event, matching: .touching, in: view)
@@ -190,21 +266,55 @@ public final class GestureEngine: @unchecked Sendable {
             maxFingerCountInSession = max(maxFingerCountInSession, count)
         }
 
-        if count >= 3 {
-            // 3+ fingers always promote cleanly to brightness slide (never blocked by palm rejection).
-            mode = .threeFingerBrightnessSlide
-            lastCentroidX = currentCentroidX()
-            lastHapticBrightnessAnchor = nil
+        if count > 1 {
+            cancelAppLongPress()
+        }
+
+        if count >= 4 {
+            switch mode {
+            case .idle, .singleFingerCandidate, .mediaScrubbing, .twoFingerPending, .threeFingerPending:
+                mode = .fourFingerPending
+                let cx = currentCentroidX()
+                fourFingerStartCentroidX = cx
+                fourFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
+                lastCentroidX = cx
+            case .twoFingerVolumeSlide:
+                // Already sliding volume -> smoothly promote to brightness slide (not a 4F tap).
+                mode = .threeFingerBrightnessSlide
+                lastCentroidX = currentCentroidX()
+                lastHapticBrightnessAnchor = nil
+            case .threeFingerBrightnessSlide, .fourFingerPending, .multiFingerSettling:
+                lastCentroidX = currentCentroidX()
+            }
+        } else if count == 3 {
+            // 3 fingers begin in pending state so quick <260ms/<14pt taps trigger 3F tap,
+            // while horizontal movement promotes cleanly to 3F brightness slide (never blocked by Handy/HUD/palm reject).
+            switch mode {
+            case .idle, .singleFingerCandidate, .mediaScrubbing, .twoFingerPending:
+                mode = .threeFingerPending
+                let cx = currentCentroidX()
+                threeFingerStartCentroidX = cx
+                threeFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
+                lastCentroidX = cx
+                lastHapticBrightnessAnchor = nil
+            case .twoFingerVolumeSlide:
+                // Escalating from an active 2F slide -> promote directly to 3F brightness slide.
+                mode = .threeFingerBrightnessSlide
+                lastCentroidX = currentCentroidX()
+                lastHapticBrightnessAnchor = nil
+            case .threeFingerPending, .threeFingerBrightnessSlide, .fourFingerPending, .multiFingerSettling:
+                lastCentroidX = currentCentroidX()
+            }
         } else if count == 2 {
             switch mode {
             case .idle, .singleFingerCandidate, .mediaScrubbing:
                 mode = .twoFingerPending
                 let cx = currentCentroidX()
                 twoFingerStartCentroidX = cx
-                twoFingerMaxMovement = 0
+                twoFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
                 lastCentroidX = cx
                 lastHapticVolumeAnchor = nil
-            case .twoFingerPending, .twoFingerVolumeSlide, .threeFingerBrightnessSlide, .multiFingerSettling:
+            case .twoFingerPending, .twoFingerVolumeSlide, .threeFingerPending, .threeFingerBrightnessSlide, .fourFingerPending, .multiFingerSettling:
                 lastCentroidX = currentCentroidX()
             }
         } else if count == 1 && mode == .idle {
@@ -214,6 +324,9 @@ public final class GestureEngine: @unchecked Sendable {
                 singleTouchStartTime = now
                 singleTouchMaxMovement = 0
                 initialSingleTarget = renderer.hitTestAction(at: only.startLocation, state: stateStore.state)
+                if case .app(let bundleId) = initialSingleTarget {
+                    scheduleAppLongPress(bundleId: bundleId)
+                }
             }
         }
 
@@ -223,6 +336,18 @@ public final class GestureEngine: @unchecked Sendable {
     @MainActor
     public func handleTouchesMoved(with event: NSEvent, in view: NSView) {
         let barWidth = effectiveBarWidth(for: view)
+        lastBarWidth = barWidth
+
+        let currentState = stateStore.state
+        if currentState.instrument.isActive {
+            handleInstrumentTouchesMoved(with: event, in: view, state: currentState, barWidth: barWidth)
+            return
+        }
+        if hasActiveInstrumentState {
+            releaseAllInstrumentTouches()
+            mode = .multiFingerSettling
+        }
+        lastTrackedInstrumentKind = nil
         let touchingSet = directTouches(from: event, matching: .touching, in: view)
         let touchingIDs = Set(touchingSet.map { TouchID($0.identity) })
         activeTouches = activeTouches.filter { touchingIDs.contains($0.key) }
@@ -254,6 +379,11 @@ public final class GestureEngine: @unchecked Sendable {
             return
         }
 
+        maxFingerCountInSession = max(maxFingerCountInSession, count)
+        if count > 1 {
+            cancelAppLongPress()
+        }
+
         let centroidX = currentCentroidX()
         let sweepWidth = max(120.0, barWidth * Self.sweepWidthFraction)
 
@@ -269,19 +399,65 @@ public final class GestureEngine: @unchecked Sendable {
                 if dist > singleTouchMaxMovement {
                     singleTouchMaxMovement = dist
                 }
+                if singleTouchMaxMovement >= Self.appLongPressMaxMovement {
+                    cancelAppLongPress()
+                }
                 if case .mediaScrub = initialSingleTarget, abs(dx) >= Self.mediaScrubDragThreshold {
+                    cancelAppLongPress()
                     mode = .mediaScrubbing
                     performMediaScrub(at: only.currentLocation, in: view)
+                } else if case .mediaPlayPause = initialSingleTarget, abs(dx) >= Self.mediaTrackSwipeThreshold {
+                    cancelAppLongPress()
+                    triggerMediaTrackSwipe(dx: dx)
+                    mode = .multiFingerSettling
                 }
+            } else if count >= 4 {
+                mode = .fourFingerPending
+                fourFingerStartCentroidX = centroidX
+                fourFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
+                lastCentroidX = centroidX
+            } else if count == 3 {
+                mode = .threeFingerPending
+                threeFingerStartCentroidX = centroidX
+                threeFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
+                lastCentroidX = centroidX
+                lastHapticBrightnessAnchor = nil
+            } else if count == 2 {
+                mode = .twoFingerPending
+                twoFingerStartCentroidX = centroidX
+                twoFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
+                lastCentroidX = centroidX
+                lastHapticVolumeAnchor = nil
             }
 
         case .mediaScrubbing:
             if count == 1, let only = activeTouches.values.first {
                 performMediaScrub(at: only.currentLocation, in: view)
+            } else if count >= 3 {
+                mode = .threeFingerBrightnessSlide
+                lastCentroidX = centroidX
+                lastHapticBrightnessAnchor = nil
+            } else if count == 2 {
+                mode = .twoFingerPending
+                twoFingerStartCentroidX = centroidX
+                twoFingerMaxMovement = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
+                lastCentroidX = centroidX
+                lastHapticVolumeAnchor = nil
             }
 
         case .twoFingerPending:
-            if count >= 2 {
+            if count >= 4 {
+                mode = .fourFingerPending
+                fourFingerStartCentroidX = centroidX
+                fourFingerMaxMovement = max(twoFingerMaxMovement, activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0)
+                lastCentroidX = centroidX
+            } else if count == 3 {
+                mode = .threeFingerPending
+                threeFingerStartCentroidX = centroidX
+                threeFingerMaxMovement = max(twoFingerMaxMovement, activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0)
+                lastCentroidX = centroidX
+                lastHapticBrightnessAnchor = nil
+            } else if count == 2 {
                 let centroidTravel = abs(centroidX - twoFingerStartCentroidX)
                 let fingerMax = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
                 twoFingerMaxMovement = max(twoFingerMaxMovement, max(centroidTravel, fingerMax))
@@ -307,6 +483,24 @@ public final class GestureEngine: @unchecked Sendable {
                 lastHapticBrightnessAnchor = nil
             }
 
+        case .threeFingerPending:
+            if count >= 4 {
+                mode = .fourFingerPending
+                fourFingerStartCentroidX = centroidX
+                fourFingerMaxMovement = max(threeFingerMaxMovement, activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0)
+                lastCentroidX = centroidX
+            } else if count == 3 {
+                let centroidTravel = abs(centroidX - threeFingerStartCentroidX)
+                let fingerMax = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
+                threeFingerMaxMovement = max(threeFingerMaxMovement, max(centroidTravel, fingerMax))
+
+                if centroidTravel >= Self.threeFingerSlideThreshold {
+                    mode = .threeFingerBrightnessSlide
+                    lastCentroidX = centroidX
+                    lastHapticBrightnessAnchor = nil
+                }
+            }
+
         case .threeFingerBrightnessSlide:
             if count >= 3 {
                 let dx = centroidX - lastCentroidX
@@ -315,6 +509,13 @@ public final class GestureEngine: @unchecked Sendable {
                 if abs(delta) > 0.0001 {
                     applyBrightnessSlide(delta: delta)
                 }
+            }
+
+        case .fourFingerPending:
+            if count >= 4 {
+                let centroidTravel = abs(centroidX - fourFingerStartCentroidX)
+                let fingerMax = activeTouches.values.map(\.maxDistanceFromStart).max() ?? 0
+                fourFingerMaxMovement = max(fourFingerMaxMovement, max(centroidTravel, fingerMax))
             }
 
         case .multiFingerSettling:
@@ -328,6 +529,18 @@ public final class GestureEngine: @unchecked Sendable {
     public func handleTouchesEnded(with event: NSEvent, in view: NSView) {
         let now = eventTimestamp(event)
         let barWidth = effectiveBarWidth(for: view)
+        lastBarWidth = barWidth
+
+        let currentState = stateStore.state
+        if currentState.instrument.isActive {
+            handleInstrumentTouchesEnded(with: event, in: view, state: currentState, barWidth: barWidth)
+            return
+        }
+        if hasActiveInstrumentState {
+            releaseAllInstrumentTouches()
+            mode = .multiFingerSettling
+        }
+        lastTrackedInstrumentKind = nil
         let endedTouches = directTouches(from: event, matching: .ended, in: view)
 
         var lastEndedLocation: CGPoint?
@@ -337,10 +550,17 @@ public final class GestureEngine: @unchecked Sendable {
             lastEndedLocation = loc
             if let tracked = activeTouches[id] {
                 let dist = hypot(loc.x - tracked.startLocation.x, loc.y - tracked.startLocation.y)
-                if mode == .singleFingerCandidate {
+                switch mode {
+                case .singleFingerCandidate:
                     singleTouchMaxMovement = max(singleTouchMaxMovement, dist)
-                } else if mode == .twoFingerPending {
+                case .twoFingerPending:
                     twoFingerMaxMovement = max(twoFingerMaxMovement, dist)
+                case .threeFingerPending:
+                    threeFingerMaxMovement = max(threeFingerMaxMovement, dist)
+                case .fourFingerPending:
+                    fourFingerMaxMovement = max(fourFingerMaxMovement, dist)
+                default:
+                    break
                 }
             }
             activeTouches.removeValue(forKey: id)
@@ -356,8 +576,14 @@ public final class GestureEngine: @unchecked Sendable {
         switch mode {
         case .singleFingerCandidate:
             if remainingCount == 0 {
+                cancelAppLongPress()
                 let releasePoint = lastEndedLocation ?? singleTouchStartLocation
-                handleSingleFingerTapRelease(at: releasePoint, now: now)
+                let dx = releasePoint.x - singleTouchStartLocation.x
+                if case .mediaPlayPause = initialSingleTarget, abs(dx) >= Self.mediaTrackSwipeThreshold {
+                    triggerMediaTrackSwipe(dx: dx)
+                } else {
+                    handleSingleFingerTapRelease(at: releasePoint, barWidth: barWidth, now: now)
+                }
                 resetSessionFields()
             }
 
@@ -390,11 +616,41 @@ public final class GestureEngine: @unchecked Sendable {
                 mode = .multiFingerSettling
             }
 
+        case .threeFingerPending:
+            if remainingCount < 3 {
+                let duration = now - sessionStartTime
+                if maxFingerCountInSession == 3,
+                   duration < Self.threeFingerTapMaxDuration,
+                   threeFingerMaxMovement < Self.threeFingerTapMaxMovement {
+                    triggerThreeFingerTap()
+                }
+                if remainingCount == 0 {
+                    resetSessionFields()
+                } else {
+                    mode = .multiFingerSettling
+                }
+            }
+
         case .threeFingerBrightnessSlide:
             if remainingCount == 0 {
                 resetSessionFields()
             } else if remainingCount < 3 {
                 mode = .multiFingerSettling
+            }
+
+        case .fourFingerPending:
+            if remainingCount < 4 {
+                let duration = now - sessionStartTime
+                if maxFingerCountInSession >= 4,
+                   duration < Self.fourFingerTapMaxDuration,
+                   fourFingerMaxMovement < Self.fourFingerTapMaxMovement {
+                    triggerFourFingerTap()
+                }
+                if remainingCount == 0 {
+                    resetSessionFields()
+                } else {
+                    mode = .multiFingerSettling
+                }
             }
 
         case .multiFingerSettling, .idle:
@@ -409,7 +665,21 @@ public final class GestureEngine: @unchecked Sendable {
 
     @MainActor
     public func handleTouchesCancelled(with event: NSEvent, in view: NSView) {
+        cancelAppLongPress()
         let barWidth = effectiveBarWidth(for: view)
+        lastBarWidth = barWidth
+
+        let currentState = stateStore.state
+        if currentState.instrument.isActive || hasActiveInstrumentState {
+            handleInstrumentTouchesCancelled(
+                with: event,
+                in: view,
+                isInstrumentActive: currentState.instrument.isActive,
+                barWidth: barWidth
+            )
+            return
+        }
+        lastTrackedInstrumentKind = nil
         let cancelled = directTouches(from: event, matching: .cancelled, in: view)
         for touch in cancelled {
             activeTouches.removeValue(forKey: TouchID(touch.identity))
@@ -428,6 +698,628 @@ public final class GestureEngine: @unchecked Sendable {
 
         let centroid: CGFloat? = remainingCount > 0 ? currentCentroidX() : nil
         publishTouchState(activeCount: remainingCount, centroidX: centroid, barWidth: barWidth)
+    }
+
+    // MARK: - Polyphonic Multi-Touch Musical Instruments Mode (Main Actor)
+
+    @MainActor
+    private var hasActiveInstrumentState: Bool {
+        !instrumentPianoNotes.isEmpty
+            || !instrumentDrumPads.isEmpty
+            || !instrumentGuitarFrets.isEmpty
+            || !instrumentThereminIDs.isEmpty
+            || !instrumentDJPads.isEmpty
+            || !instrumentPlayingTouchIDs.isEmpty
+            || instrumentPendingControlTouch != nil
+    }
+
+    @MainActor
+    private func allocateThereminVoiceID() -> UInt64 {
+        let id = nextThereminVoiceID
+        nextThereminVoiceID &+= 1
+        if nextThereminVoiceID == 0 {
+            nextThereminVoiceID = 1
+        }
+        return id
+    }
+
+    @MainActor
+    private func handleInstrumentTouchesBegan(
+        with event: NSEvent,
+        in view: NSView,
+        state: BarRenderState,
+        now: TimeInterval,
+        barWidth: CGFloat
+    ) {
+        if mode != .idle {
+            resetSessionFields()
+        }
+
+        if let prevKind = lastTrackedInstrumentKind, prevKind != state.instrument.kind {
+            releaseAllInstrumentTouches()
+        }
+        lastTrackedInstrumentKind = state.instrument.kind
+
+        // Reconcile against AppKit's authoritative active touching set to avoid ghost touches / stuck voices.
+        let touchingSet = directTouches(from: event, matching: .touching, in: view)
+        let touchingIDs = Set(touchingSet.map { TouchID($0.identity) })
+        activeTouches = activeTouches.filter { touchingIDs.contains($0.key) }
+        pruneStaleInstrumentTouches(keeping: touchingIDs)
+
+        let began = directTouches(from: event, matching: .began, in: view)
+        var didTriggerHaptic = false
+
+        for touch in began {
+            let id = TouchID(touch.identity)
+            let loc = touch.location(in: view)
+            activeTouches[id] = TrackedTouch(
+                startLocation: loc,
+                currentLocation: loc,
+                startTime: now,
+                maxDistanceFromStart: 0
+            )
+
+            // Guard against any reused TouchID holding a prior instrument voice or control.
+            releaseActivePlayingTouch(for: id)
+            if instrumentPendingControlTouch?.id == id {
+                instrumentPendingControlTouch = nil
+            }
+
+            let target = renderer.hitTestAction(at: loc, state: state)
+            switch target {
+            case .pianoKey(let note):
+                instrumentPlayingTouchIDs.insert(id)
+                instrumentPianoNotes[id] = note
+                stateStore.systemDelegate?.pianoNoteOn(midiNote: note, velocity: 0.92)
+                didTriggerHaptic = true
+            case .drumPad(let index):
+                instrumentPlayingTouchIDs.insert(id)
+                instrumentDrumPads[id] = index
+                stateStore.systemDelegate?.drumPadHit(index: index, velocity: 0.95)
+                didTriggerHaptic = true
+            case .guitarFret(let index):
+                instrumentPlayingTouchIDs.insert(id)
+                instrumentGuitarFrets[id] = index
+                stateStore.systemDelegate?.guitarPluck(fret: index, velocity: 0.92)
+                didTriggerHaptic = true
+            case .thereminSurface(let normX, let normY):
+                instrumentPlayingTouchIDs.insert(id)
+                let voiceID = allocateThereminVoiceID()
+                instrumentThereminIDs[id] = voiceID
+                let clampedX = max(0.0, min(1.0, normX))
+                let clampedY = max(0.0, min(1.0, normY))
+                stateStore.systemDelegate?.thereminVoiceBegan(id: voiceID, normX: clampedX, normY: clampedY)
+                didTriggerHaptic = true
+            case .djPad(let index):
+                instrumentPlayingTouchIDs.insert(id)
+                instrumentDJPads[id] = index
+                stateStore.systemDelegate?.djPadPress(index: index, velocity: 0.95)
+                didTriggerHaptic = true
+            case .instrumentExit,
+                 .instrumentSelect,
+                 .instrumentOctaveDown,
+                 .instrumentOctaveUp,
+                 .instrumentToneCycle,
+                 .instrumentJamSyncToggle,
+                 .instrumentAutoTuneToggle:
+                instrumentPendingControlTouch = (id: id, target: target)
+            default:
+                break
+            }
+        }
+
+        if didTriggerHaptic && stateStore.systemDelegate != nil {
+            performLightHaptic()
+        }
+
+        // Keep activeTouches synced with any other touching fingers (e.g. stationary fingers).
+        for touch in touchingSet {
+            let id = TouchID(touch.identity)
+            if activeTouches[id] == nil {
+                let loc = touch.location(in: view)
+                activeTouches[id] = TrackedTouch(
+                    startLocation: loc,
+                    currentLocation: loc,
+                    startTime: now,
+                    maxDistanceFromStart: 0
+                )
+            }
+        }
+
+        let count = activeTouches.count
+        let centroid: CGFloat? = count > 0 ? currentCentroidX() : nil
+        publishTouchState(activeCount: count, centroidX: centroid, barWidth: barWidth)
+    }
+
+    @MainActor
+    private func handleInstrumentTouchesMoved(
+        with event: NSEvent,
+        in view: NSView,
+        state: BarRenderState,
+        barWidth: CGFloat
+    ) {
+        if mode != .idle {
+            resetSessionFields()
+        }
+
+        if let prevKind = lastTrackedInstrumentKind, prevKind != state.instrument.kind {
+            releaseAllInstrumentTouches()
+        }
+        lastTrackedInstrumentKind = state.instrument.kind
+
+        let touchingSet = directTouches(from: event, matching: .touching, in: view)
+        let touchingIDs = Set(touchingSet.map { TouchID($0.identity) })
+        activeTouches = activeTouches.filter { touchingIDs.contains($0.key) }
+        pruneStaleInstrumentTouches(keeping: touchingIDs)
+
+        let now = eventTimestamp(event)
+        var didTriggerSlideHaptic = false
+
+        for touch in touchingSet {
+            let id = TouchID(touch.identity)
+            let loc = touch.location(in: view)
+            if var tracked = activeTouches[id] {
+                tracked.currentLocation = loc
+                let dist = hypot(loc.x - tracked.startLocation.x, loc.y - tracked.startLocation.y)
+                if dist > tracked.maxDistanceFromStart {
+                    tracked.maxDistanceFromStart = dist
+                }
+                activeTouches[id] = tracked
+            } else {
+                activeTouches[id] = TrackedTouch(
+                    startLocation: loc,
+                    currentLocation: loc,
+                    startTime: now,
+                    maxDistanceFromStart: 0
+                )
+            }
+
+            guard instrumentPlayingTouchIDs.contains(id) else { continue }
+
+            let hit = renderer.hitTestAction(at: loc, state: state)
+            switch state.instrument.kind {
+            case .piano:
+                switch hit {
+                case .pianoKey(let newNote):
+                    if let oldNote = instrumentPianoNotes[id] {
+                        if newNote != oldNote {
+                            instrumentPianoNotes[id] = newNote
+                            releasePianoNoteIfUnused(oldNote)
+                            stateStore.systemDelegate?.pianoNoteOn(midiNote: newNote, velocity: 0.85)
+                            didTriggerSlideHaptic = true
+                        }
+                    } else {
+                        instrumentPianoNotes[id] = newNote
+                        stateStore.systemDelegate?.pianoNoteOn(midiNote: newNote, velocity: 0.85)
+                        didTriggerSlideHaptic = true
+                    }
+                default:
+                    // Finger moved off piano keys (.none or toolbar) -> release cleanly.
+                    if let oldNote = instrumentPianoNotes.removeValue(forKey: id) {
+                        releasePianoNoteIfUnused(oldNote)
+                    }
+                }
+
+            case .drums:
+                switch hit {
+                case .drumPad(let newPad):
+                    if let oldPad = instrumentDrumPads[id] {
+                        if newPad != oldPad {
+                            instrumentDrumPads[id] = newPad
+                            releaseDrumPadIfUnused(oldPad)
+                            stateStore.systemDelegate?.drumPadHit(index: newPad, velocity: 0.90)
+                            didTriggerSlideHaptic = true
+                        }
+                    } else {
+                        instrumentDrumPads[id] = newPad
+                        stateStore.systemDelegate?.drumPadHit(index: newPad, velocity: 0.90)
+                        didTriggerSlideHaptic = true
+                    }
+                default:
+                    if let oldPad = instrumentDrumPads.removeValue(forKey: id) {
+                        releaseDrumPadIfUnused(oldPad)
+                    }
+                }
+
+            case .guitar:
+                switch hit {
+                case .guitarFret(let newFret):
+                    if let oldFret = instrumentGuitarFrets[id] {
+                        if newFret != oldFret {
+                            instrumentGuitarFrets[id] = newFret
+                            releaseGuitarFretIfUnused(oldFret)
+                            stateStore.systemDelegate?.guitarPluck(fret: newFret, velocity: 0.82)
+                            didTriggerSlideHaptic = true
+                        }
+                    } else {
+                        instrumentGuitarFrets[id] = newFret
+                        stateStore.systemDelegate?.guitarPluck(fret: newFret, velocity: 0.82)
+                        didTriggerSlideHaptic = true
+                    }
+                default:
+                    if let oldFret = instrumentGuitarFrets.removeValue(forKey: id) {
+                        releaseGuitarFretIfUnused(oldFret)
+                    }
+                }
+
+            case .theremin:
+                if let (normX, normY) = resolveThereminCoordinates(at: loc, hit: hit, in: view, state: state) {
+                    if let voiceID = instrumentThereminIDs[id] {
+                        stateStore.systemDelegate?.thereminVoiceMoved(id: voiceID, normX: normX, normY: normY)
+                    } else {
+                        let voiceID = allocateThereminVoiceID()
+                        instrumentThereminIDs[id] = voiceID
+                        stateStore.systemDelegate?.thereminVoiceBegan(id: voiceID, normX: normX, normY: normY)
+                        didTriggerSlideHaptic = true
+                    }
+                } else if let voiceID = instrumentThereminIDs.removeValue(forKey: id) {
+                    stateStore.systemDelegate?.thereminVoiceEnded(id: voiceID)
+                }
+
+            case .dj:
+                switch hit {
+                case .djPad(let newPad):
+                    if let oldPad = instrumentDJPads[id] {
+                        if newPad != oldPad {
+                            instrumentDJPads[id] = newPad
+                            releaseDJPadIfUnused(oldPad)
+                            stateStore.systemDelegate?.djPadPress(index: newPad, velocity: 0.90)
+                            didTriggerSlideHaptic = true
+                        }
+                    } else {
+                        instrumentDJPads[id] = newPad
+                        stateStore.systemDelegate?.djPadPress(index: newPad, velocity: 0.90)
+                        didTriggerSlideHaptic = true
+                    }
+                default:
+                    if let oldPad = instrumentDJPads.removeValue(forKey: id) {
+                        releaseDJPadIfUnused(oldPad)
+                    }
+                }
+            }
+        }
+
+        if didTriggerSlideHaptic && stateStore.systemDelegate != nil {
+            performLightHaptic()
+        }
+
+        let count = activeTouches.count
+        let centroid: CGFloat? = count > 0 ? currentCentroidX() : nil
+        publishTouchState(activeCount: count, centroidX: centroid, barWidth: barWidth)
+    }
+
+    @MainActor
+    private func handleInstrumentTouchesEnded(
+        with event: NSEvent,
+        in view: NSView,
+        state: BarRenderState,
+        barWidth: CGFloat
+    ) {
+        let endedTouches = directTouches(from: event, matching: .ended, in: view)
+        var didExitInstrument = false
+
+        for touch in endedTouches {
+            let id = TouchID(touch.identity)
+            let loc = touch.location(in: view)
+            let tracked = activeTouches.removeValue(forKey: id)
+
+            if releaseActivePlayingTouch(for: id) {
+                continue
+            } else if let pending = instrumentPendingControlTouch, pending.id == id {
+                instrumentPendingControlTouch = nil
+                let endTarget = renderer.hitTestAction(at: loc, state: state)
+                let dist = tracked.map { hypot(loc.x - $0.startLocation.x, loc.y - $0.startLocation.y) } ?? 0
+                if endTarget == pending.target || (endTarget == .none && dist < 12.0) {
+                    if pending.target == .instrumentExit {
+                        didExitInstrument = true
+                    }
+                    triggerInstrumentControl(pending.target)
+                }
+            }
+        }
+
+        let remainingTouching = directTouches(from: event, matching: .touching, in: view)
+        let remainingIDs = Set(remainingTouching.map { TouchID($0.identity) })
+        activeTouches = activeTouches.filter { remainingIDs.contains($0.key) }
+        pruneStaleInstrumentTouches(keeping: remainingIDs)
+
+        let remainingCount = activeTouches.count
+        if didExitInstrument {
+            if remainingCount > 0 {
+                mode = .multiFingerSettling
+            } else {
+                resetSessionFields()
+            }
+        } else if remainingCount == 0 {
+            resetSessionFields()
+        }
+
+        let centroid: CGFloat? = remainingCount > 0 ? currentCentroidX() : nil
+        publishTouchState(activeCount: remainingCount, centroidX: centroid, barWidth: barWidth)
+    }
+
+    @MainActor
+    private func handleInstrumentTouchesCancelled(
+        with event: NSEvent,
+        in view: NSView,
+        isInstrumentActive: Bool,
+        barWidth: CGFloat
+    ) {
+        let cancelled = directTouches(from: event, matching: .cancelled, in: view)
+        for touch in cancelled {
+            let id = TouchID(touch.identity)
+            activeTouches.removeValue(forKey: id)
+            releaseActivePlayingTouch(for: id)
+            if instrumentPendingControlTouch?.id == id {
+                instrumentPendingControlTouch = nil
+            }
+        }
+
+        let remainingTouching = directTouches(from: event, matching: .touching, in: view)
+        let remainingIDs = Set(remainingTouching.map { TouchID($0.identity) })
+        activeTouches = activeTouches.filter { remainingIDs.contains($0.key) }
+        if isInstrumentActive {
+            pruneStaleInstrumentTouches(keeping: remainingIDs)
+        } else {
+            releaseAllInstrumentTouches()
+            lastTrackedInstrumentKind = nil
+        }
+
+        let remainingCount = activeTouches.count
+        if remainingCount == 0 {
+            resetSessionFields()
+        } else if !isInstrumentActive {
+            mode = .multiFingerSettling
+        }
+
+        let centroid: CGFloat? = remainingCount > 0 ? currentCentroidX() : nil
+        publishTouchState(activeCount: remainingCount, centroidX: centroid, barWidth: barWidth)
+    }
+
+    @MainActor
+    private func resolveThereminCoordinates(
+        at loc: CGPoint,
+        hit: BarHitTarget,
+        in view: NSView,
+        state: BarRenderState
+    ) -> (normX: Float, normY: Float)? {
+        if case .thereminSurface(let normX, let normY) = hit {
+            return (max(0.0, min(1.0, normX)), max(0.0, min(1.0, normY)))
+        }
+        // Preserve continuous glide if the finger grazes vertically past the 30pt edge while still over the ribbon.
+        if hit == .none && loc.x >= 0 && loc.x <= view.bounds.width {
+            let probe = CGPoint(x: loc.x, y: view.bounds.midY)
+            if case .thereminSurface(let normX, _) = renderer.hitTestAction(at: probe, state: state) {
+                let normY = Float(max(0.0, min(1.0, loc.y / max(1.0, view.bounds.height))))
+                return (max(0.0, min(1.0, normX)), normY)
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private func triggerInstrumentControl(_ target: BarHitTarget) {
+        switch target {
+        case .instrumentExit:
+            releaseAllInstrumentTouches()
+            lastTrackedInstrumentKind = nil
+            guard let delegate = stateStore.systemDelegate else { return }
+            delegate.exitInstrumentMode()
+            performLightHaptic()
+        case .instrumentSelect(let kind):
+            releaseAllInstrumentTouches()
+            lastTrackedInstrumentKind = kind
+            guard let delegate = stateStore.systemDelegate else { return }
+            delegate.selectInstrument(kind)
+            performLightHaptic()
+        case .instrumentOctaveDown:
+            guard let delegate = stateStore.systemDelegate else { return }
+            delegate.instrumentShiftOctave(delta: -1)
+            performLightHaptic()
+        case .instrumentOctaveUp:
+            guard let delegate = stateStore.systemDelegate else { return }
+            delegate.instrumentShiftOctave(delta: 1)
+            performLightHaptic()
+        case .instrumentToneCycle:
+            guard let delegate = stateStore.systemDelegate else { return }
+            delegate.instrumentCycleTone()
+            performLightHaptic()
+        case .instrumentJamSyncToggle:
+            guard let delegate = stateStore.systemDelegate else { return }
+            delegate.instrumentToggleJamSync()
+            performLightHaptic()
+        case .instrumentAutoTuneToggle:
+            guard let delegate = stateStore.systemDelegate else { return }
+            delegate.instrumentToggleAutoTune()
+            performLightHaptic()
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    @discardableResult
+    private func releaseActivePlayingTouch(for id: TouchID) -> Bool {
+        var didRelease = instrumentPlayingTouchIDs.remove(id) != nil
+        if let note = instrumentPianoNotes.removeValue(forKey: id) {
+            releasePianoNoteIfUnused(note)
+            didRelease = true
+        }
+        if let pad = instrumentDrumPads.removeValue(forKey: id) {
+            releaseDrumPadIfUnused(pad)
+            didRelease = true
+        }
+        if let fret = instrumentGuitarFrets.removeValue(forKey: id) {
+            releaseGuitarFretIfUnused(fret)
+            didRelease = true
+        }
+        if let voiceID = instrumentThereminIDs.removeValue(forKey: id) {
+            stateStore.systemDelegate?.thereminVoiceEnded(id: voiceID)
+            didRelease = true
+        }
+        if let djPad = instrumentDJPads.removeValue(forKey: id) {
+            releaseDJPadIfUnused(djPad)
+            didRelease = true
+        }
+        return didRelease
+    }
+
+    @MainActor
+    private func releasePianoNoteIfUnused(_ note: Int) {
+        guard !instrumentPianoNotes.values.contains(note) else { return }
+        stateStore.systemDelegate?.pianoNoteOff(midiNote: note)
+    }
+
+    @MainActor
+    private func releaseDrumPadIfUnused(_ index: Int) {
+        guard !instrumentDrumPads.values.contains(index) else { return }
+        stateStore.systemDelegate?.drumPadRelease(index: index)
+    }
+
+    @MainActor
+    private func releaseGuitarFretIfUnused(_ fret: Int) {
+        guard !instrumentGuitarFrets.values.contains(fret) else { return }
+        stateStore.systemDelegate?.guitarRelease(fret: fret)
+    }
+
+    @MainActor
+    private func releaseDJPadIfUnused(_ index: Int) {
+        guard !instrumentDJPads.values.contains(index) else { return }
+        stateStore.systemDelegate?.djPadRelease(index: index)
+    }
+
+    @MainActor
+    private func pruneStaleInstrumentTouches(keeping validIDs: Set<TouchID>) {
+        if let pending = instrumentPendingControlTouch, !validIDs.contains(pending.id) {
+            instrumentPendingControlTouch = nil
+        }
+
+        if !instrumentPlayingTouchIDs.isEmpty {
+            instrumentPlayingTouchIDs = instrumentPlayingTouchIDs.filter { validIDs.contains($0) }
+        }
+
+        if !instrumentPianoNotes.isEmpty {
+            let staleIDs = instrumentPianoNotes.keys.filter { !validIDs.contains($0) }
+            if !staleIDs.isEmpty {
+                var orphanedNotes = Set<Int>()
+                for id in staleIDs {
+                    if let note = instrumentPianoNotes.removeValue(forKey: id) {
+                        orphanedNotes.insert(note)
+                    }
+                }
+                if let delegate = stateStore.systemDelegate {
+                    for note in orphanedNotes where !instrumentPianoNotes.values.contains(note) {
+                        delegate.pianoNoteOff(midiNote: note)
+                    }
+                }
+            }
+        }
+
+        if !instrumentDrumPads.isEmpty {
+            let staleIDs = instrumentDrumPads.keys.filter { !validIDs.contains($0) }
+            if !staleIDs.isEmpty {
+                var orphanedPads = Set<Int>()
+                for id in staleIDs {
+                    if let pad = instrumentDrumPads.removeValue(forKey: id) {
+                        orphanedPads.insert(pad)
+                    }
+                }
+                if let delegate = stateStore.systemDelegate {
+                    for pad in orphanedPads where !instrumentDrumPads.values.contains(pad) {
+                        delegate.drumPadRelease(index: pad)
+                    }
+                }
+            }
+        }
+
+        if !instrumentGuitarFrets.isEmpty {
+            let staleIDs = instrumentGuitarFrets.keys.filter { !validIDs.contains($0) }
+            if !staleIDs.isEmpty {
+                var orphanedFrets = Set<Int>()
+                for id in staleIDs {
+                    if let fret = instrumentGuitarFrets.removeValue(forKey: id) {
+                        orphanedFrets.insert(fret)
+                    }
+                }
+                if let delegate = stateStore.systemDelegate {
+                    for fret in orphanedFrets where !instrumentGuitarFrets.values.contains(fret) {
+                        delegate.guitarRelease(fret: fret)
+                    }
+                }
+            }
+        }
+
+        if !instrumentThereminIDs.isEmpty {
+            let staleIDs = instrumentThereminIDs.keys.filter { !validIDs.contains($0) }
+            if !staleIDs.isEmpty {
+                var orphanedVoices: [UInt64] = []
+                for id in staleIDs {
+                    if let voiceID = instrumentThereminIDs.removeValue(forKey: id) {
+                        orphanedVoices.append(voiceID)
+                    }
+                }
+                if let delegate = stateStore.systemDelegate {
+                    for voiceID in orphanedVoices {
+                        delegate.thereminVoiceEnded(id: voiceID)
+                    }
+                }
+            }
+        }
+
+        if !instrumentDJPads.isEmpty {
+            let staleIDs = instrumentDJPads.keys.filter { !validIDs.contains($0) }
+            if !staleIDs.isEmpty {
+                var orphanedDJPads = Set<Int>()
+                for id in staleIDs {
+                    if let pad = instrumentDJPads.removeValue(forKey: id) {
+                        orphanedDJPads.insert(pad)
+                    }
+                }
+                if let delegate = stateStore.systemDelegate {
+                    for pad in orphanedDJPads where !instrumentDJPads.values.contains(pad) {
+                        delegate.djPadRelease(index: pad)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func releaseAllInstrumentTouches() {
+        instrumentPendingControlTouch = nil
+        instrumentPlayingTouchIDs.removeAll()
+
+        let notesToRelease = Set(instrumentPianoNotes.values)
+        instrumentPianoNotes.removeAll()
+
+        let padsToRelease = Set(instrumentDrumPads.values)
+        instrumentDrumPads.removeAll()
+
+        let fretsToRelease = Set(instrumentGuitarFrets.values)
+        instrumentGuitarFrets.removeAll()
+
+        let thereminVoicesToRelease = Array(instrumentThereminIDs.values)
+        instrumentThereminIDs.removeAll()
+
+        let djPadsToRelease = Set(instrumentDJPads.values)
+        instrumentDJPads.removeAll()
+
+        guard let delegate = stateStore.systemDelegate else { return }
+        for note in notesToRelease {
+            delegate.pianoNoteOff(midiNote: note)
+        }
+        for pad in padsToRelease {
+            delegate.drumPadRelease(index: pad)
+        }
+        for fret in fretsToRelease {
+            delegate.guitarRelease(fret: fret)
+        }
+        for voiceID in thereminVoicesToRelease {
+            delegate.thereminVoiceEnded(id: voiceID)
+        }
+        for pad in djPadsToRelease {
+            delegate.djPadRelease(index: pad)
+        }
     }
 
     // MARK: - Gesture Actions
@@ -481,11 +1373,82 @@ public final class GestureEngine: @unchecked Sendable {
         } else {
             toastText = "PLAY · PAUSE"
         }
-        stateStore.showHUD(.toast(text: toastText, accentHex: "#38BDF8"), holdSeconds: 0.75)
+        stateStore.showHUD(.toast(text: toastText, accentHex: stateStore.state.theme.accentHex), holdSeconds: 0.75)
     }
 
     @MainActor
-    private func performMediaScrub(at location: CGPoint, in view: NSView) {
+    private func triggerThreeFingerTap() {
+        guard let delegate = stateStore.systemDelegate else { return }
+        delegate.handleThreeFingerTap()
+        performLightHaptic()
+    }
+
+    @MainActor
+    private func triggerFourFingerTap() {
+        guard let delegate = stateStore.systemDelegate else { return }
+        delegate.handleFourFingerTap()
+        performLightHaptic()
+    }
+
+    @MainActor
+    internal func triggerMediaTrackSwipe(dx: CGFloat) {
+        guard let delegate = stateStore.systemDelegate else { return }
+        let accentHex = stateStore.state.theme.accentHex
+        if dx > 0 {
+            delegate.nextTrack()
+            performLightHaptic()
+            stateStore.showHUD(.toast(text: "Next Track", accentHex: accentHex), holdSeconds: 0.85)
+        } else {
+            delegate.previousTrack()
+            performLightHaptic()
+            stateStore.showHUD(.toast(text: "Prev Track", accentHex: accentHex), holdSeconds: 0.85)
+        }
+    }
+
+    @MainActor
+    internal func triggerAppLongPress(bundleId: String, at point: CGPoint, barWidth: CGFloat) {
+        let normalizedX = Float(max(0.0, min(1.0, point.x / max(1.0, barWidth))))
+        stateStore.triggerTouchRipple(normalizedX: normalizedX)
+        guard let delegate = stateStore.systemDelegate else { return }
+        delegate.handleAppLongPress(bundleId: bundleId)
+        performLightHaptic()
+    }
+
+    @MainActor
+    private func scheduleAppLongPress(bundleId: String) {
+        cancelAppLongPress()
+        let token = singleTouchSessionToken
+        let workItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.fireAppLongPressIfValid(bundleId: bundleId, sessionToken: token)
+            }
+        }
+        appLongPressWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.appLongPressDuration, execute: workItem)
+    }
+
+    private func cancelAppLongPress() {
+        singleTouchSessionToken &+= 1
+        appLongPressWorkItem?.cancel()
+        appLongPressWorkItem = nil
+    }
+
+    @MainActor
+    private func fireAppLongPressIfValid(bundleId: String, sessionToken: UInt64) {
+        guard sessionToken == singleTouchSessionToken,
+              mode == .singleFingerCandidate,
+              activeTouches.count == 1,
+              singleTouchMaxMovement < Self.appLongPressMaxMovement else {
+            return
+        }
+        appLongPressWorkItem = nil
+        // Suppress release tap once long-press fires.
+        mode = .multiFingerSettling
+        triggerAppLongPress(bundleId: bundleId, at: singleTouchStartLocation, barWidth: lastBarWidth)
+    }
+
+    @MainActor
+    internal func performMediaScrub(at location: CGPoint, in view: NSView) {
         // Keep vertical coordinate centered on the strip so slight vertical finger drift
         // doesn't break continuous timeline scrubbing.
         let clampedPoint = CGPoint(
@@ -500,10 +1463,91 @@ public final class GestureEngine: @unchecked Sendable {
     }
 
     @MainActor
-    private func handleSingleFingerTapRelease(at releasePoint: CGPoint, now: TimeInterval) {
+    public func executeHitTarget(
+        _ target: BarHitTarget,
+        at point: CGPoint,
+        barWidth: CGFloat,
+        triggerRipple: Bool = true
+    ) {
+        guard target != .none else { return }
+        if triggerRipple {
+            let normalizedX = Float(max(0.0, min(1.0, point.x / max(1.0, barWidth))))
+            stateStore.triggerTouchRipple(normalizedX: normalizedX)
+        }
+        guard let delegate = stateStore.systemDelegate else { return }
+
+        switch target {
+        case .none:
+            break
+        case .virtualEsc:
+            delegate.pressEscape()
+            performLightHaptic()
+        case .app(let bundleId):
+            delegate.activateApp(bundleId: bundleId)
+            performLightHaptic()
+        case .mediaScrub(let normalizedProgress):
+            delegate.seekMedia(normalizedProgress: max(0.0, min(1.0, normalizedProgress)))
+            performLightHaptic()
+        case .mediaPlayPause:
+            delegate.togglePlayPause()
+            performLightHaptic()
+        case .notification(let app):
+            delegate.openNotificationApp(app)
+            performLightHaptic()
+        case .agent(let source):
+            delegate.openAgentApp(source)
+            performLightHaptic()
+        case .micGuardToggle:
+            delegate.toggleMicMute()
+            performLightHaptic()
+        case .telemetryPeek:
+            delegate.showTelemetryPeek()
+            performLightHaptic()
+        case .instrumentToggle:
+            delegate.toggleInstrumentMode()
+            performLightHaptic()
+        case .instrumentExit:
+            releaseAllInstrumentTouches()
+            lastTrackedInstrumentKind = nil
+            delegate.exitInstrumentMode()
+            performLightHaptic()
+        case .instrumentSelect(let kind):
+            releaseAllInstrumentTouches()
+            lastTrackedInstrumentKind = kind
+            delegate.selectInstrument(kind)
+            performLightHaptic()
+        case .instrumentOctaveDown:
+            delegate.instrumentShiftOctave(delta: -1)
+            performLightHaptic()
+        case .instrumentOctaveUp:
+            delegate.instrumentShiftOctave(delta: 1)
+            performLightHaptic()
+        case .instrumentToneCycle:
+            delegate.instrumentCycleTone()
+            performLightHaptic()
+        case .instrumentJamSyncToggle:
+            delegate.instrumentToggleJamSync()
+            performLightHaptic()
+        case .instrumentAutoTuneToggle:
+            delegate.instrumentToggleAutoTune()
+            performLightHaptic()
+        case .pianoKey, .drumPad, .guitarFret, .thereminSurface, .djPad:
+            // Instrument playing surfaces are driven via press-drag-release lifecycle.
+            break
+        case .handyControl(let action):
+            delegate.handleHandyControl(action)
+            performLightHaptic()
+        case .actionSlot(let id):
+            delegate.executeAction(id: id)
+            performLightHaptic()
+        }
+    }
+
+    @MainActor
+    private func handleSingleFingerTapRelease(at releasePoint: CGPoint, barWidth: CGFloat, now: TimeInterval) {
         let contactDuration = now - singleTouchStartTime
 
-        // Anti-typo palm rejection (1-finger taps ONLY; never blocks 2-/3-finger swipes).
+        // Anti-typo palm rejection (1-finger taps ONLY; never blocks multi-finger gestures).
         if contactDuration < Self.minSingleTapDuration {
             return
         }
@@ -521,27 +1565,7 @@ public final class GestureEngine: @unchecked Sendable {
         }
 
         guard target != .none else { return }
-        guard let delegate = stateStore.systemDelegate else { return }
-
-        switch target {
-        case .none:
-            break
-        case .app(let bundleId):
-            delegate.activateApp(bundleId: bundleId)
-            performLightHaptic()
-        case .mediaScrub(let normalizedProgress):
-            delegate.seekMedia(normalizedProgress: max(0.0, min(1.0, normalizedProgress)))
-            performLightHaptic()
-        case .mediaPlayPause:
-            delegate.togglePlayPause()
-            performLightHaptic()
-        case .notification(let app):
-            delegate.openNotificationApp(app)
-            performLightHaptic()
-        case .actionSlot(let id):
-            delegate.executeAction(id: id)
-            performLightHaptic()
-        }
+        executeHitTarget(target, at: releasePoint, barWidth: barWidth, triggerRipple: true)
     }
 
     // MARK: - Helpers
@@ -607,6 +1631,7 @@ public final class GestureEngine: @unchecked Sendable {
     }
 
     private func resetSessionFields() {
+        cancelAppLongPress()
         mode = .idle
         sessionStartTime = 0
         maxFingerCountInSession = 0
@@ -616,6 +1641,10 @@ public final class GestureEngine: @unchecked Sendable {
         singleTouchMaxMovement = 0
         twoFingerStartCentroidX = 0
         twoFingerMaxMovement = 0
+        threeFingerStartCentroidX = 0
+        threeFingerMaxMovement = 0
+        fourFingerStartCentroidX = 0
+        fourFingerMaxMovement = 0
         lastCentroidX = 0
         lastHapticVolumeAnchor = nil
         lastHapticBrightnessAnchor = nil

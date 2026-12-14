@@ -5,50 +5,184 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 APP_DIR="${BUILD_DIR}/BarOS.app"
 INSTALL_APP="/Applications/BarOS.app"
-BARCTL_OUT="${HOME}/.local/bin/barctl"
+BARCTL_INSTALL_DIR="${HOME}/.local/bin"
+BARCTL_INSTALL_PATH="${BARCTL_INSTALL_DIR}/barctl"
 
+MIN_MACOS="13.0"
+UNIVERSAL=0
+TARGET_ARCH="$(uname -m)"
+MAKE_DMG=0
+MAKE_ZIP=0
+NO_INSTALL=0
+
+usage() {
+  cat <<'EOF'
+Usage: ./build-mac.sh [options]
+
+Options:
+  --universal           Build Universal Binary (arm64 + x86_64) via lipo
+  --arch <arm64|x86_64> Build for a single architecture (default: host arch)
+  --dmg                 Create distributable build/BarOS-<ver>-<arch>.dmg
+  --zip                 Create distributable build/BarOS-<ver>-<arch>.zip
+  --no-install          Skip installing /Applications/BarOS.app and ~/.local/bin/barctl
+  -h, --help            Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --universal)
+      UNIVERSAL=1
+      shift
+      ;;
+    --arch)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --arch requires an argument (arm64 or x86_64)" >&2
+        exit 2
+      fi
+      UNIVERSAL=0
+      TARGET_ARCH="$2"
+      shift 2
+      ;;
+    --arch=*)
+      UNIVERSAL=0
+      TARGET_ARCH="${1#--arch=}"
+      shift
+      ;;
+    --dmg)
+      MAKE_DMG=1
+      shift
+      ;;
+    --zip)
+      MAKE_ZIP=1
+      shift
+      ;;
+    --no-install)
+      NO_INSTALL=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "${UNIVERSAL}" -eq 0 ]]; then
+  case "${TARGET_ARCH}" in
+    arm64|x86_64) ;;
+    *)
+      echo "Error: unsupported architecture '${TARGET_ARCH}' (expected arm64 or x86_64)" >&2
+      exit 2
+      ;;
+  esac
+fi
+
+SDK_PATH="$(xcrun --show-sdk-path)"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${ROOT_DIR}/Resources/Info.plist" 2>/dev/null || echo '0.4.0')"
+ARCH_TAG="$( [[ "${UNIVERSAL}" -eq 1 ]] && echo "universal" || echo "${TARGET_ARCH}" )"
+
+SWIFT_FILES=(
+  "${ROOT_DIR}/Sources/Core/BarConfig.swift"
+  "${ROOT_DIR}/Sources/Core/TouchBarState.swift"
+  "${ROOT_DIR}/Sources/Core/GestureEngine.swift"
+  "${ROOT_DIR}/Sources/Core/BarCanvasView.swift"
+  "${ROOT_DIR}/Sources/Renderer/MetalShaders.swift"
+  "${ROOT_DIR}/Sources/Renderer/BarOLEDViewRenderer.swift"
+  "${ROOT_DIR}/Sources/System/LiveJamEngine.swift"
+  "${ROOT_DIR}/Sources/System/PianoSynth.swift"
+  "${ROOT_DIR}/Sources/System/HardwareControls.swift"
+  "${ROOT_DIR}/Sources/System/HardwareTelemetry.swift"
+  "${ROOT_DIR}/Sources/System/LayerController.swift"
+  "${ROOT_DIR}/Sources/IPC/IPCServer.swift"
+  "${ROOT_DIR}/Sources/UI/PreviewWindowController.swift"
+  "${ROOT_DIR}/Sources/UI/SettingsWindowController.swift"
+  "${ROOT_DIR}/Sources/AppMain.swift"
+)
+
+FRAMEWORK_FLAGS=(
+  -framework Cocoa
+  -framework Metal
+  -framework QuartzCore
+  -framework AVFoundation
+  -framework CoreAudio
+  -framework AudioToolbox
+  -framework IOKit
+  -framework CoreGraphics
+  -framework Carbon
+  -framework ServiceManagement
+  -framework ApplicationServices
+  -framework UniformTypeIdentifiers
+)
+
+compile_slice() {
+  local arch="$1"
+  local target="${arch}-apple-macosx${MIN_MACOS}"
+
+  echo "  -> Compiling Objective-C DFRBridge.m (${arch})..."
+  clang -c -O2 -fobjc-arc -fmodules \
+    -arch "${arch}" \
+    -mmacosx-version-min="${MIN_MACOS}" \
+    -isysroot "${SDK_PATH}" \
+    -Wall -Wextra -Werror \
+    "${ROOT_DIR}/Sources/Core/DFRBridge.m" \
+    -o "${BUILD_DIR}/DFRBridge-${arch}.o"
+
+  echo "  -> Compiling BarOS Swift module (${target})..."
+  swiftc -O -whole-module-optimization -parse-as-library \
+    -target "${target}" \
+    -sdk "${SDK_PATH}" \
+    -import-objc-header "${ROOT_DIR}/Sources/Core/DFRBridge.h" \
+    "${BUILD_DIR}/DFRBridge-${arch}.o" \
+    "${SWIFT_FILES[@]}" \
+    "${FRAMEWORK_FLAGS[@]}" \
+    -o "${BUILD_DIR}/BarOS-${arch}"
+  strip -x "${BUILD_DIR}/BarOS-${arch}"
+
+  echo "  -> Compiling barctl CLI (${target})..."
+  swiftc -O \
+    -target "${target}" \
+    -sdk "${SDK_PATH}" \
+    "${ROOT_DIR}/CLI/barctl.swift" \
+    -o "${BUILD_DIR}/barctl-${arch}"
+  strip -x "${BUILD_DIR}/barctl-${arch}"
+}
+
+echo "=== Building BarOS v${VERSION} (${ARCH_TAG}, macOS ${MIN_MACOS}+) ==="
 rm -rf "${BUILD_DIR}"
-mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" "${HOME}/.local/bin"
+mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
-echo "[1/5] Compiling Objective-C DFRBridge.m..."
-clang -c -O2 -fobjc-arc -fmodules -arch x86_64 -mmacosx-version-min=14.0 \
-  -Wall -Wextra -Werror \
-  "${ROOT_DIR}/Sources/Core/DFRBridge.m" \
-  -o "${BUILD_DIR}/DFRBridge.o"
+echo "[1/5] Compiling native binaries..."
+if [[ "${UNIVERSAL}" -eq 1 ]]; then
+  compile_slice "arm64"
+  compile_slice "x86_64"
 
-echo "[2/5] Compiling BarOS Swift modules (swiftc -O -whole-module-optimization)..."
-swiftc -O -whole-module-optimization -parse-as-library \
-  -target x86_64-apple-macosx14.0 \
-  -import-objc-header "${ROOT_DIR}/Sources/Core/DFRBridge.h" \
-  "${BUILD_DIR}/DFRBridge.o" \
-  "${ROOT_DIR}/Sources/Core/TouchBarState.swift" \
-  "${ROOT_DIR}/Sources/Core/GestureEngine.swift" \
-  "${ROOT_DIR}/Sources/Core/BarCanvasView.swift" \
-  "${ROOT_DIR}/Sources/Renderer/MetalShaders.swift" \
-  "${ROOT_DIR}/Sources/Renderer/BarOLEDViewRenderer.swift" \
-  "${ROOT_DIR}/Sources/System/HardwareControls.swift" \
-  "${ROOT_DIR}/Sources/System/HardwareTelemetry.swift" \
-  "${ROOT_DIR}/Sources/System/LayerController.swift" \
-  "${ROOT_DIR}/Sources/IPC/IPCServer.swift" \
-  "${ROOT_DIR}/Sources/AppMain.swift" \
-  -framework Cocoa \
-  -framework Metal \
-  -framework QuartzCore \
-  -framework CoreAudio \
-  -framework AudioToolbox \
-  -framework IOKit \
-  -framework CoreGraphics \
-  -o "${APP_DIR}/Contents/MacOS/BarOS"
+  echo "[2/5] Creating Universal Mach-O binaries with lipo..."
+  lipo -create \
+    "${BUILD_DIR}/BarOS-arm64" \
+    "${BUILD_DIR}/BarOS-x86_64" \
+    -output "${APP_DIR}/Contents/MacOS/BarOS"
 
-strip -x "${APP_DIR}/Contents/MacOS/BarOS"
+  lipo -create \
+    "${BUILD_DIR}/barctl-arm64" \
+    "${BUILD_DIR}/barctl-x86_64" \
+    -output "${APP_DIR}/Contents/MacOS/barctl"
+else
+  compile_slice "${TARGET_ARCH}"
 
-echo "[3/5] Compiling barctl CLI -> ${BARCTL_OUT}..."
-swiftc -O -target x86_64-apple-macosx14.0 \
-  "${ROOT_DIR}/CLI/barctl.swift" \
-  -o "${BARCTL_OUT}"
-strip -x "${BARCTL_OUT}"
+  echo "[2/5] Staging ${TARGET_ARCH} binaries into BarOS.app..."
+  cp "${BUILD_DIR}/BarOS-${TARGET_ARCH}" "${APP_DIR}/Contents/MacOS/BarOS"
+  cp "${BUILD_DIR}/barctl-${TARGET_ARCH}" "${APP_DIR}/Contents/MacOS/barctl"
+fi
 
-echo "[4/5] Generating sleek OLED AppIcon.icns & Info.plist..."
+chmod +x "${APP_DIR}/Contents/MacOS/BarOS" "${APP_DIR}/Contents/MacOS/barctl"
+
+echo "[3/5] Generating OLED AppIcon.icns & Info.plist..."
 cp "${ROOT_DIR}/Resources/Info.plist" "${APP_DIR}/Contents/Info.plist"
 
 ICONSET="${BUILD_DIR}/AppIcon.iconset"
@@ -142,15 +276,69 @@ SWIFT
 iconutil -c icns "${ICONSET}" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
 rm -rf "${ICONSET}"
 
-echo "[5/5] Ad-hoc signing & installing to ${INSTALL_APP}..."
-codesign --force --deep --sign - "${APP_DIR}"
+SIGN_IDENTITY="${BAROS_SIGN_IDENTITY:-}"
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"BarOS Local Dev"'; then
+    SIGN_IDENTITY="BarOS Local Dev"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
+
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+  echo "[4/5] Ad-hoc signing BarOS.app (including bundled barctl)..."
+else
+  echo "[4/5] Signing BarOS.app with persistent identity '${SIGN_IDENTITY}' (preserves Accessibility TCC across rebuilds)..."
+fi
+codesign --force --sign "${SIGN_IDENTITY}" "${APP_DIR}/Contents/MacOS/barctl"
+codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_DIR}"
 codesign --verify --deep --strict "${APP_DIR}"
 
-rm -rf "${INSTALL_APP}"
-cp -R "${APP_DIR}" "${INSTALL_APP}"
-codesign --verify --deep --strict "${INSTALL_APP}"
+if [[ "${NO_INSTALL}" -eq 0 ]]; then
+  echo "[5/5] Installing ${INSTALL_APP} & ${BARCTL_INSTALL_PATH}..."
+  rm -rf "${INSTALL_APP}"
+  cp -R "${APP_DIR}" "${INSTALL_APP}"
+  codesign --verify --deep --strict "${INSTALL_APP}"
+
+  mkdir -p "${BARCTL_INSTALL_DIR}"
+  cp "${APP_DIR}/Contents/MacOS/barctl" "${BARCTL_INSTALL_PATH}"
+  chmod +x "${BARCTL_INSTALL_PATH}"
+else
+  echo "[5/5] Skipping local install (--no-install)."
+fi
+
+if [[ "${MAKE_ZIP}" -eq 1 ]]; then
+  ZIP_PATH="${BUILD_DIR}/BarOS-${VERSION}-${ARCH_TAG}.zip"
+  echo "  -> Packaging ZIP: ${ZIP_PATH}"
+  rm -f "${ZIP_PATH}"
+  ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "${ZIP_PATH}"
+fi
+
+if [[ "${MAKE_DMG}" -eq 1 ]]; then
+  DMG_PATH="${BUILD_DIR}/BarOS-${VERSION}-${ARCH_TAG}.dmg"
+  DMG_STAGE="${BUILD_DIR}/dmg-stage"
+  echo "  -> Packaging DMG: ${DMG_PATH}"
+  rm -rf "${DMG_STAGE}" "${DMG_PATH}"
+  mkdir -p "${DMG_STAGE}"
+  cp -R "${APP_DIR}" "${DMG_STAGE}/"
+  ln -s /Applications "${DMG_STAGE}/Applications"
+  hdiutil create \
+    -volname "BarOS ${VERSION}" \
+    -srcfolder "${DMG_STAGE}" \
+    -ov \
+    -format UDZO \
+    "${DMG_PATH}" >/dev/null
+  rm -rf "${DMG_STAGE}"
+fi
 
 echo "=== BUILD COMPLETE ==="
-ls -lh "${INSTALL_APP}/Contents/MacOS/BarOS" "${BARCTL_OUT}"
-du -sh "${INSTALL_APP}"
-otool -L "${INSTALL_APP}/Contents/MacOS/BarOS" | head -n 20
+lipo -info "${APP_DIR}/Contents/MacOS/BarOS" "${APP_DIR}/Contents/MacOS/barctl"
+ls -lh "${APP_DIR}/Contents/MacOS/BarOS" "${APP_DIR}/Contents/MacOS/barctl"
+du -sh "${APP_DIR}"
+if [[ "${MAKE_ZIP}" -eq 1 ]]; then
+  ls -lh "${BUILD_DIR}/BarOS-${VERSION}-${ARCH_TAG}.zip"
+fi
+if [[ "${MAKE_DMG}" -eq 1 ]]; then
+  ls -lh "${BUILD_DIR}/BarOS-${VERSION}-${ARCH_TAG}.dmg"
+fi
+otool -L "${APP_DIR}/Contents/MacOS/BarOS" | head -n 20
